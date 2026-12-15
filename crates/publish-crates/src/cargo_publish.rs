@@ -226,8 +226,10 @@ impl Package {
             .unwrap_or_else(|| Duration::from_secs(30));
         sleep(publish_delay).await;
 
+        // Only the workspace's own entries: re-resolving its third-party dependencies here can fail
+        // under the registry's `min-publish-age`, when every matching release is yanked or too new.
         let mut cmd = Command::new("cargo");
-        cmd.arg("update");
+        cmd.args(["update", "--workspace"]);
         cmd.current_dir(&self.path);
         let output = cmd.output().await?;
         if !output.status.success() {
