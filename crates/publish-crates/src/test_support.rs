@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use indoc::{formatdoc, indoc};
+use indoc::formatdoc;
 
 pub(crate) fn options(path: PathBuf) -> crate::Options {
     crate::Options {
@@ -51,6 +51,8 @@ pub(crate) fn package_map(
 pub(crate) async fn consumer_of_local_foo(
     workspace: &Path,
 ) -> std::sync::Arc<crate::package::Package> {
+    use indoc::indoc;
+
     let workspace_manifest_path = workspace.join("Cargo.toml");
     std::fs::write(
         &workspace_manifest_path,
