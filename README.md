@@ -143,4 +143,5 @@ task lint:fc
 task test:fc
 task test:doc
 task spellcheck
+task cooldown:check
 ```
