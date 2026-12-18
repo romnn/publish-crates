@@ -45,3 +45,6 @@ publish-crates.workspace = true
 [dev-dependencies]
 similar-asserts.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"

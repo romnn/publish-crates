@@ -39,3 +39,6 @@ itertools.workspace = true
 indoc.workspace = true
 serde = "1"
 serde_yaml = "0"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"
