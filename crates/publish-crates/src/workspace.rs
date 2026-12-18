@@ -141,6 +141,7 @@ pub(crate) async fn update_workspace_dependencies(
 
 #[cfg(test)]
 mod tests {
+    use indoc::indoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
     use crate::test_support::{options, package_map, write_member};
@@ -150,20 +151,20 @@ mod tests {
     async fn update_workspace_dependencies_adds_versions_for_local_path_deps() {
         // Synthetic workspace manifest with a path-only workspace dependency
         // and a normal crates.io dependency that should be left untouched.
-        let workspace_manifest = r#"
-[workspace]
-members = ["crates/foo", "crates/bar", "crates/consumer"]
+        let workspace_manifest = indoc! {r#"
+            [workspace]
+            members = ["crates/foo", "crates/bar", "crates/consumer"]
 
-[workspace.package]
-version = "1.2.3"
+            [workspace.package]
+            version = "1.2.3"
 
-[workspace.dependencies]
-foo-alias = { package = "foo", path = "crates/foo", version = "*" }
-serde = "1"
+            [workspace.dependencies]
+            foo-alias = { package = "foo", path = "crates/foo", version = "*" }
+            serde = "1"
 
-[workspace.dependencies.bar]
-path = "crates/bar"
-"#;
+            [workspace.dependencies.bar]
+            path = "crates/bar"
+        "#};
 
         // Create a temporary workspace directory with Cargo.toml.
         let tmp = tempfile::tempdir().unwrap();
@@ -179,10 +180,11 @@ path = "crates/bar"
         write_member(
             tmp.path(),
             "consumer",
-            r"[dependencies]
-foo-alias.workspace = true
-bar.workspace = true
-",
+            indoc! {"
+                [dependencies]
+                foo-alias.workspace = true
+                bar.workspace = true
+            "},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()
@@ -266,22 +268,24 @@ bar.workspace = true
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/test-support", "crates/consumer"]
-resolver = "2"
+            indoc! {r#"
+                [workspace]
+                members = ["crates/test-support", "crates/consumer"]
+                resolver = "2"
 
-[workspace.dependencies]
-test-support = { path = "crates/test-support" }
-"#,
+                [workspace.dependencies]
+                test-support = { path = "crates/test-support" }
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "test-support", "");
         write_member(
             temp.path(),
             "consumer",
-            r"[dev-dependencies]
-test-support.workspace = true
-",
+            indoc! {"
+                [dev-dependencies]
+                test-support.workspace = true
+            "},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()

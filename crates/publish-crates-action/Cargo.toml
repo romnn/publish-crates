@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 authors.workspace = true
+readme.workspace = true
 description.workspace = true
 repository.workspace = true
 
@@ -30,11 +31,14 @@ action-core = { workspace = true, features = ["derive"] }
 # async runtime
 tokio = { version = "1", features = ["full"] }
 
-publish-crates = { path = "../publish-crates/" }
+publish-crates.workspace = true
 
 [dev-dependencies]
 similar-asserts.workspace = true
 itertools.workspace = true
-indoc = "2"
+indoc.workspace = true
 serde = "1"
 serde_yaml = "0"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"

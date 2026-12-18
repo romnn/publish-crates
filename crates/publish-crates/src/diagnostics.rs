@@ -120,6 +120,7 @@ pub(crate) fn classify_publish_error(text: &str) -> PublishError {
 
 #[cfg(test)]
 mod tests {
+    use indoc::{formatdoc, indoc};
     use similar_asserts::assert_eq as sim_assert_eq;
 
     #[test]
@@ -153,40 +154,44 @@ mod tests {
     /// Recognizes only Cargo's min-publish-age rejection, quoted from cargo 1.100.
     #[test]
     fn detects_dependencies_rejected_by_min_publish_age() {
-        let too_new = r#"error: failed to prepare local package for uploading
+        let too_new = indoc! {r#"
+            error: failed to prepare local package for uploading
 
-Caused by:
-  failed to select a version for the requirement `micromux = "=0.4.6"`
-    version 0.4.6 is too new (published 35 seconds ago, minimum age 1 week)
-  location searched: crates.io index
-  required by package `micromux-control v0.4.6 (/repo/crates/micromux-control)`
-  help: to preserve the min-publish-age, downgrade the requirement to "0.4.2"
-  help: to use too-new packages anyways, re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`
-"#;
+            Caused by:
+              failed to select a version for the requirement `micromux = "=0.4.6"`
+                version 0.4.6 is too new (published 35 seconds ago, minimum age 1 week)
+              location searched: crates.io index
+              required by package `micromux-control v0.4.6 (/repo/crates/micromux-control)`
+              help: to preserve the min-publish-age, downgrade the requirement to "0.4.2"
+              help: to use too-new packages anyways, re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`
+        "#};
         // A dry run warns about an existing version before the resolution error that fails it.
-        let dry_run = format!(
-            "warning: crate micromux-control@0.4.6 already exists on crates.io index\n{too_new}"
-        );
+        let dry_run = formatdoc! {"
+            warning: crate micromux-control@0.4.6 already exists on crates.io index
+            {too_new}"};
         // A version the index does not list yet is the lag that publish_delay waits out.
-        let missing_version = r#"error: failed to select a version for the requirement `micromux = "=0.4.7"`
-candidate versions found which didn't match: 0.4.6, 0.4.5, 0.4.4, ...
-location searched: crates.io index
-required by package `micromux-control v0.4.7 (/repo/crates/micromux-control)`
-"#;
+        let missing_version = indoc! {r#"
+            error: failed to select a version for the requirement `micromux = "=0.4.7"`
+            candidate versions found which didn't match: 0.4.6, 0.4.5, 0.4.4, ...
+            location searched: crates.io index
+            required by package `micromux-control v0.4.7 (/repo/crates/micromux-control)`
+        "#};
         // A feature conflict can also come from index lag, so it must stay retryable.
-        let feature_conflict = r"error: failed to select a version for `micromux`.
-    ... required by package `micromux-control v0.4.7 (/repo/crates/micromux-control)`
-versions that meet the requirements `^0.4` are: 0.4.6
-the package `micromux-control` depends on `micromux`, with features: `control` but `micromux` does not have these features.
-failed to select a version for `micromux` which could resolve this conflict
-";
+        let feature_conflict = indoc! {"
+            error: failed to select a version for `micromux`.
+                ... required by package `micromux-control v0.4.7 (/repo/crates/micromux-control)`
+            versions that meet the requirements `^0.4` are: 0.4.6
+            the package `micromux-control` depends on `micromux`, with features: `control` but `micromux` does not have these features.
+            failed to select a version for `micromux` which could resolve this conflict
+        "};
 
         // A caret requirement can match several releases that are all too new.
-        let several = r#"error: failed to select a version for the requirement `micromux = "^0.4"`
-  version 0.4.5 is too new (published 2 days ago, minimum age 1 week)
-  version 0.4.6 is too new (published 35 seconds ago, minimum age 1 week)
-location searched: crates.io index
-"#;
+        let several = indoc! {r#"
+            error: failed to select a version for the requirement `micromux = "^0.4"`
+              version 0.4.5 is too new (published 2 days ago, minimum age 1 week)
+              version 0.4.6 is too new (published 35 seconds ago, minimum age 1 week)
+            location searched: crates.io index
+        "#};
 
         // Rejection names the package and every rejected release
         let micromux = Some(super::TooNewDependency {
@@ -211,10 +216,14 @@ location searched: crates.io index
     /// Treats only Cargo's duplicate error as published, not the warning a dry run prints.
     #[test]
     fn detects_already_published_versions() {
-        let error = "    Updating crates.io index\n\
-                     error: crate micromux@0.4.6 already exists on crates.io index\n";
-        let dry_run_warning = "warning: crate micromux@0.4.6 already exists on crates.io index\n\
-                               error: could not compile `micromux` (lib) due to 1 previous error\n";
+        let error = indoc! {"
+                Updating crates.io index
+            error: crate micromux@0.4.6 already exists on crates.io index
+        "};
+        let dry_run_warning = indoc! {"
+            warning: crate micromux@0.4.6 already exists on crates.io index
+            error: could not compile `micromux` (lib) due to 1 previous error
+        "};
 
         // Forced progress output loses its carriage return when terminal escapes are stripped.
         let after_progress = "    Updating crates.io index    error: crate micromux@0.4.6 \

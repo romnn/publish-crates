@@ -25,6 +25,7 @@ maximal_features = true
 version = "0.1.2"
 edition = "2024"
 license = "MIT"
+readme = "README.md"
 authors = ["romnn <contact@romnn.com>"]
 description = "Publish rust crates with support for cargo workspaces"
 repository = "https://github.com/romnn/publish-crates"
@@ -36,6 +37,8 @@ lto = true
 strip = true
 
 [workspace.dependencies]
+publish-crates = { path = "crates/publish-crates" }
+
 color-eyre = "0"
 thiserror = "2"
 
@@ -48,6 +51,7 @@ shlex = "2.0.1"
 
 # testing
 similar-asserts = "2.0.0"
+indoc = "2"
 itertools = "0"
 tempfile = "3"
 

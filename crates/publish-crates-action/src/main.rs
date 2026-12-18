@@ -6,6 +6,11 @@ use publish_crates::{Options, publish};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+// musl's own allocator serializes every allocation and holds on to freed memory.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn parse_package_names(value: Option<String>) -> Option<Vec<String>> {
     let packages = value?
         .split([',', ' ', '\t', '\n', '\r'])
@@ -264,8 +269,11 @@ mod tests {
 
     #[test]
     fn package_names_accept_commas_and_whitespace() {
+        let names = indoc! {"
+            core, cli
+            action"};
         sim_assert_eq!(
-            parse_package_names(Some("core, cli\naction".to_string())),
+            parse_package_names(Some(names.to_string())),
             Some(vec![
                 "core".to_string(),
                 "cli".to_string(),

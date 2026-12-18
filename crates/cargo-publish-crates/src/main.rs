@@ -6,6 +6,11 @@ use publish_crates as publish;
 use std::path::PathBuf;
 use std::time::Duration;
 
+// musl's own allocator serializes every allocation and holds on to freed memory.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn parse_duration_string(duration: &str) -> eyre::Result<Duration> {
     duration_string::DurationString::from_string(duration.into())
         .map(Into::into)

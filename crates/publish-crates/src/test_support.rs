@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use indoc::formatdoc;
+
 pub(crate) fn options(path: PathBuf) -> crate::Options {
     crate::Options {
         path,
@@ -24,14 +26,13 @@ pub(crate) fn write_member(workspace: &Path, name: &str, manifest_suffix: &str) 
         .expect("package source directory must be created");
     std::fs::write(
         package_dir.join("Cargo.toml"),
-        format!(
-            r#"[package]
-name = "{name}"
-version = "1.2.3"
-edition = "2021"
+        formatdoc! {r#"
+            [package]
+            name = "{name}"
+            version = "1.2.3"
+            edition = "2021"
 
-{manifest_suffix}"#
-        ),
+            {manifest_suffix}"#},
     )
     .expect("package manifest must be written");
     // Add a minimal lib target so Cargo considers this crate valid.
@@ -50,22 +51,26 @@ pub(crate) fn package_map(
 pub(crate) async fn consumer_of_local_foo(
     workspace: &Path,
 ) -> std::sync::Arc<crate::package::Package> {
+    use indoc::indoc;
+
     let workspace_manifest_path = workspace.join("Cargo.toml");
     std::fs::write(
         &workspace_manifest_path,
-        r#"[workspace]
-members = ["crates/foo", "crates/consumer"]
-resolver = "2"
-"#,
+        indoc! {r#"
+            [workspace]
+            members = ["crates/foo", "crates/consumer"]
+            resolver = "2"
+        "#},
     )
     .expect("workspace manifest must be written");
     write_member(workspace, "foo", "");
     write_member(
         workspace,
         "consumer",
-        r#"[dependencies]
-foo = { path = "../foo" }
-"#,
+        indoc! {r#"
+            [dependencies]
+            foo = { path = "../foo" }
+        "#},
     );
 
     let metadata = cargo_metadata::MetadataCommand::new()

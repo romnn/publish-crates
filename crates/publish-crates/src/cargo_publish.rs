@@ -253,16 +253,16 @@ impl Package {
 mod tests {
     use std::path::Path;
 
+    use indoc::formatdoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
     use crate::test_support::consumer_of_local_foo;
 
     /// Returns Cargo's rejection of `package@version` under `min-publish-age`.
     fn too_new_stderr(package: &str, version: &str) -> String {
-        format!(
-            "error: failed to select a version for the requirement `{package} = \"={version}\"`\n  \
-             version {version} is too new (published 3 seconds ago, minimum age 1 week)"
-        )
+        formatdoc! {r#"
+            error: failed to select a version for the requirement `{package} = "={version}"`
+              version {version} is too new (published 3 seconds ago, minimum age 1 week)"#}
     }
 
     /// Returns a stand-in for `cargo publish` that records each run's age policy in `log`.
@@ -277,18 +277,18 @@ mod tests {
     ) -> async_process::Command {
         let mut cmd = async_process::Command::new("sh");
         cmd.arg("-c")
-            .arg(format!(
-                r#"if [ "${var}" = allow ]; then
-  echo allow >> "$LOG"
-  [ -z "$ALLOWED_STDERR" ] && exit 0
-  printf '%s\n' "$ALLOWED_STDERR" >&2
-else
-  echo strict >> "$LOG"
-  printf '%s\n' "$STRICT_STDERR" >&2
-fi
-exit 1"#,
+            .arg(formatdoc! {r#"
+                if [ "${var}" = allow ]; then
+                  echo allow >> "$LOG"
+                  [ -z "$ALLOWED_STDERR" ] && exit 0
+                  printf '%s\n' "$ALLOWED_STDERR" >&2
+                else
+                  echo strict >> "$LOG"
+                  printf '%s\n' "$STRICT_STDERR" >&2
+                fi
+                exit 1"#,
                 var = crate::diagnostics::INCOMPATIBLE_PUBLISH_AGE_ENV,
-            ))
+            })
             .env_remove(crate::diagnostics::INCOMPATIBLE_PUBLISH_AGE_ENV)
             .env("LOG", log)
             .env("STRICT_STDERR", strict_stderr)
@@ -393,8 +393,12 @@ exit 1"#,
 
         // A dry run of an existing version warns about it on every run.
         let warning = "warning: crate consumer@1.2.3 already exists on crates.io index";
-        let strict = format!("{warning}\n{}", too_new_stderr("foo", "1.2.3"));
-        let allowed = format!("{warning}\nerror: could not compile `consumer`");
+        let strict = formatdoc! {"
+            {warning}
+            {}", too_new_stderr("foo", "1.2.3")};
+        let allowed = formatdoc! {"
+            {warning}
+            error: could not compile `consumer`"};
         let stub = publish_stub(&log, &strict, Some(&allowed));
 
         let error = attempt_bounded(&consumer, stub, 0, false)
