@@ -1371,6 +1371,7 @@ dependencies = [
  "futures",
  "http",
  "humantime",
+ "indoc",
  "parking_lot",
  "reqwest 0.13.5",
  "semver",

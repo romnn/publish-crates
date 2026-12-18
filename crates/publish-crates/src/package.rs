@@ -89,6 +89,7 @@ pub(crate) fn find_packages(
 
 #[cfg(test)]
 mod tests {
+    use indoc::indoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
     use crate::test_support::{options, package_map, write_member};
@@ -99,10 +100,11 @@ mod tests {
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/foo", "crates/bar"]
-resolver = "2"
-"#,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/foo", "crates/bar"]
+                resolver = "2"
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "foo", "");

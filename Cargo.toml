@@ -51,6 +51,7 @@ shlex = "2.0.1"
 
 # testing
 similar-asserts = "2.0.0"
+indoc = "2"
 itertools = "0"
 tempfile = "3"
 

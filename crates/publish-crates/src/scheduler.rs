@@ -111,11 +111,9 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
                     tasks.push({
                         let options = Arc::clone(&options);
                         Box::pin(async move {
-                            let res = p.publish(options).await;
-
-                            // Release the concurrency slot before reporting completion.
-                            drop(permit);
-                            res
+                            // Holds the concurrency slot until this package's publish completes.
+                            let _permit = permit;
+                            p.publish(options).await
                         })
                     });
                 }

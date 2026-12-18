@@ -36,6 +36,6 @@ publish-crates.workspace = true
 [dev-dependencies]
 similar-asserts.workspace = true
 itertools.workspace = true
-indoc = "2"
+indoc.workspace = true
 serde = "1"
 serde_yaml = "0"

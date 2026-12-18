@@ -141,6 +141,7 @@ pub(crate) async fn build_dag(
 
 #[cfg(test)]
 mod tests {
+    use indoc::indoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
     use crate::test_support::{options, package_map, write_member};
@@ -152,10 +153,11 @@ mod tests {
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/foo", "crates/build-support", "crates/consumer"]
-resolver = "2"
-"#,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/foo", "crates/build-support", "crates/consumer"]
+                resolver = "2"
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "foo", "");
@@ -163,12 +165,13 @@ resolver = "2"
         write_member(
             temp.path(),
             "consumer",
-            r#"[dependencies]
-renamed = { package = "foo", path = "../foo" }
+            indoc! {r#"
+                [dependencies]
+                renamed = { package = "foo", path = "../foo" }
 
-[build-dependencies]
-build-support = { path = "../build-support" }
-"#,
+                [build-dependencies]
+                build-support = { path = "../build-support" }
+            "#},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()
@@ -227,22 +230,24 @@ build-support = { path = "../build-support" }
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/test-support", "crates/consumer"]
-resolver = "2"
+            indoc! {r#"
+                [workspace]
+                members = ["crates/test-support", "crates/consumer"]
+                resolver = "2"
 
-[workspace.dependencies]
-test-support = { path = "crates/test-support" }
-"#,
+                [workspace.dependencies]
+                test-support = { path = "crates/test-support" }
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "test-support", "publish = false\n");
         write_member(
             temp.path(),
             "consumer",
-            r"[dev-dependencies]
-test-support.workspace = true
-",
+            indoc! {"
+                [dev-dependencies]
+                test-support.workspace = true
+            "},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()
@@ -291,19 +296,21 @@ test-support.workspace = true
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/test-util", "crates/consumer"]
-resolver = "2"
-"#,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/test-util", "crates/consumer"]
+                resolver = "2"
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "test-util", "publish = false\n");
         write_member(
             temp.path(),
             "consumer",
-            r#"[dev-dependencies]
-test-util = { path = "../test-util" }
-"#,
+            indoc! {r#"
+                [dev-dependencies]
+                test-util = { path = "../test-util" }
+            "#},
         );
         let consumer_manifest_path = temp
             .path()
@@ -344,10 +351,11 @@ test-util = { path = "../test-util" }
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/test-support", "crates/consumer"]
-resolver = "2"
-"#,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/test-support", "crates/consumer"]
+                resolver = "2"
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "test-support", "");
@@ -356,9 +364,10 @@ resolver = "2"
         write_member(
             temp.path(),
             "consumer",
-            r#"[target.'cfg(target_os="linux")'.dev-dependencies]
-test-support = { path = "../test-support" }
-"#,
+            indoc! {r#"
+                [target.'cfg(target_os="linux")'.dev-dependencies]
+                test-support = { path = "../test-support" }
+            "#},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()
@@ -411,19 +420,21 @@ test-support = { path = "../test-support" }
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/test-support", "crates/consumer"]
-resolver = "2"
-"#,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/test-support", "crates/consumer"]
+                resolver = "2"
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "test-support", "publish = false\n");
         write_member(
             temp.path(),
             "consumer",
-            r#"[dev-dependencies]
-test-support = { path = "../test-support", version = "*" }
-"#,
+            indoc! {r#"
+                [dev-dependencies]
+                test-support = { path = "../test-support", version = "*" }
+            "#},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()
@@ -451,19 +462,21 @@ test-support = { path = "../test-support", version = "*" }
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
-            r#"[workspace]
-members = ["crates/private-lib", "crates/consumer"]
-resolver = "2"
-"#,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/private-lib", "crates/consumer"]
+                resolver = "2"
+            "#},
         )
         .expect("workspace manifest must be written");
         write_member(temp.path(), "private-lib", "publish = false\n");
         write_member(
             temp.path(),
             "consumer",
-            r#"[dependencies]
-private-lib = { path = "../private-lib" }
-"#,
+            indoc! {r#"
+                [dependencies]
+                private-lib = { path = "../private-lib" }
+            "#},
         );
 
         let metadata = cargo_metadata::MetadataCommand::new()
