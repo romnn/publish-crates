@@ -1,10 +1,26 @@
-# publish-crates
+<h1 align="center">publish-crates</h1>
 
-[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/romnn/publish-crates/build.yaml?label=build">](https://github.com/romnn/publish-crates/actions/workflows/build.yaml)
-[<img alt="test status" src="https://img.shields.io/github/actions/workflow/status/romnn/publish-crates/test.yaml?label=test">](https://github.com/romnn/publish-crates/actions/workflows/test.yaml)
-[![dependency status](https://deps.rs/repo/github/romnn/publish-crates/status.svg)](https://deps.rs/repo/github/romnn/publish-crates)
-[<img alt="docs.rs" src="https://img.shields.io/docsrs/publish-crates/latest?label=docs.rs">](https://docs.rs/publish-crates)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/publish-crates">](https://crates.io/crates/publish-crates)
+<p align="center">
+    <a href="https://github.com/romnn/publish-crates/actions/workflows/build.yaml"
+        ><img
+            alt="build status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/publish-crates/build.yaml?branch=main&label=build"
+    /></a>
+    <a href="https://github.com/romnn/publish-crates/actions/workflows/test.yaml"
+        ><img
+            alt="test status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/publish-crates/test.yaml?branch=main&label=test"
+    /></a>
+    <a href="https://deps.rs/repo/github/romnn/publish-crates"
+        ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/publish-crates/status.svg"
+    /></a>
+    <a href="https://docs.rs/publish-crates"
+        ><img alt="docs.rs" src="https://img.shields.io/docsrs/publish-crates/latest?label=docs.rs"
+    /></a>
+    <a href="https://crates.io/crates/publish-crates"
+        ><img alt="crates.io" src="https://img.shields.io/crates/v/publish-crates"
+    /></a>
+</p>
 
 `publish-crates` publishes Cargo workspace packages in dependency order. Independent packages can
 publish concurrently; a package with local path dependencies waits until those dependencies are
@@ -18,10 +34,13 @@ The repository provides:
 
 ## Installation
 
+Pick one:
+
 ```bash
+# With Homebrew
 brew install --cask romnn/tap/cargo-publish-crates
 
-# Or install from crates.io.
+# From source, which compiles it and takes a few minutes
 cargo install --locked cargo-publish-crates
 ```
 

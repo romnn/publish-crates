@@ -1,6 +1,5 @@
 [package]
 name = "cargo-publish-crates"
-readme = "../../README.md"
 documentation = "https://docs.rs/cargo-publish-crates"
 publish = true
 
@@ -8,6 +7,7 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 authors.workspace = true
+readme.workspace = true
 description.workspace = true
 repository.workspace = true
 
@@ -40,7 +40,7 @@ duration-string = "0"
 # async runtime
 tokio = { version = "1", features = ["full"] }
 
-publish-crates = { path = "../publish-crates/" }
+publish-crates.workspace = true
 
 [dev-dependencies]
 similar-asserts.workspace = true

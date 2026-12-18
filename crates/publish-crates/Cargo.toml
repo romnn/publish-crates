@@ -1,6 +1,5 @@
 [package]
 name = "publish-crates"
-readme = "../../README.md"
 documentation = "https://docs.rs/publish-crates"
 publish = true
 
@@ -8,6 +7,7 @@ version.workspace = true
 license.workspace = true
 edition.workspace = true
 authors.workspace = true
+readme.workspace = true
 description.workspace = true
 repository.workspace = true
 categories = [
