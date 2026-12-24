@@ -49,11 +49,13 @@ parking_lot = "0"
 action-core = "0"
 shlex = "2.0.1"
 
+# files
+tempfile = "3"
+
 # testing
 similar-asserts = "2.0.0"
 indoc = "2"
 itertools = "0"
-tempfile = "3"
 
 [workspace.lints.rust]
 warnings = { level = "warn", priority = -1 }

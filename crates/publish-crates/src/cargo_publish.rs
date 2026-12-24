@@ -7,6 +7,7 @@ use crate::diagnostics::{
 };
 use crate::package::Package;
 use action_core as action;
+use async_process::Command;
 use color_eyre::eyre;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -14,6 +15,21 @@ use tokio::time::{Duration, sleep};
 
 const DATETIME_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] =
     time::macros::format_description!("[hour]:[minute]:[second]");
+
+/// Returns the `cargo publish` call that the checks and the uploads of a run share.
+pub(crate) fn publish_command(options: &Options) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("publish");
+    if options.no_verify {
+        cmd.arg("--no-verify");
+    }
+    // The resolved versions are uncommitted, and Cargo accepts this flag only once.
+    if options.resolve_versions && !options.allows_dirty() {
+        cmd.arg("--allow-dirty");
+    }
+    cmd.args(&options.extra_args);
+    cmd
+}
 
 impl Package {
     /// Decides whether Cargo may publish this package with too new dependencies allowed.
@@ -77,7 +93,7 @@ impl Package {
     /// Once `run_failed` turns true, the wait for a retry ends with the last failure.
     pub async fn attempt_publish(
         &self,
-        mut cmd: async_process::Command,
+        mut cmd: Command,
         max_retries: usize,
         caller_chose_publish_age: bool,
         mut run_failed: watch::Receiver<bool>,
@@ -164,55 +180,20 @@ impl Package {
         options: Arc<Options>,
         run_failed: watch::Receiver<bool>,
     ) -> eyre::Result<Arc<Self>> {
-        use async_process::Command;
-
         action::info!("[{}@{}] publishing", self.inner.name, self.inner.version);
 
-        let mut cmd = Command::new("cargo");
+        let mut cmd = publish_command(&options);
         // In a workspace root, the directory alone would select the workspace's default members.
-        cmd.args(["publish", "--package", &self.inner.name]);
-
-        if options.no_verify {
-            cmd.arg("--no-verify");
-        }
+        cmd.args(["--package", &self.inner.name]);
         cmd.current_dir(&self.path);
         if let Some(ref token) = options.registry_token {
             cmd.env("CARGO_REGISTRY_TOKEN", token);
         }
-        if options.dry_run {
-            cmd.arg("--dry-run");
-            // Local package versions are unavailable on crates.io during a dry-run.
-            if options.resolve_versions && !self.deps.read().is_empty() {
-                // Skip Cargo's dry-run because its dependency lookup would always fail.
-                action::info!(
-                    "[{}@{}] dry-run: proceed without `cargo publish --dry-run` due to resolve version incompatibility",
-                    self.inner.name,
-                    self.inner.version
-                );
-                *self.published.lock() = true;
-                return Ok(self);
-            }
-        }
-        if options.resolve_versions {
-            // Resolved versions intentionally modify Cargo.toml before publishing.
-            cmd.arg("--allow-dirty");
-        }
-        cmd.args(&options.extra_args);
 
         let max_retries = options.max_retries.unwrap_or(10);
         let caller_chose_publish_age = std::env::var_os(INCOMPATIBLE_PUBLISH_AGE_ENV).is_some();
         self.attempt_publish(cmd, max_retries, caller_chose_publish_age, run_failed)
             .await?;
-
-        if options.dry_run {
-            action::info!(
-                "[{}@{}] dry-run: skip waiting for successful publish",
-                &self.inner.name,
-                self.inner.version
-            );
-            *self.published.lock() = true;
-            return Ok(self);
-        }
 
         // Cargo has already waited for the registry's index to list this version.
         let publish_delay = options

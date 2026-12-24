@@ -52,6 +52,18 @@ impl Package {
     }
 }
 
+/// Lists packages alphabetically by name and version.
+pub(crate) fn package_list<'a>(packages: impl Iterator<Item = &'a Arc<Package>>) -> String {
+    let mut names: Vec<_> = packages
+        .map(|package| format!("{}@{}", package.inner.name, package.inner.version))
+        .collect();
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    names.sort();
+    names.join(", ")
+}
+
 /// Returns every workspace package by its directory, marked whether this run publishes it.
 ///
 /// # Errors
