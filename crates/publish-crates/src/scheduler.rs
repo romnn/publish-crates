@@ -8,8 +8,7 @@ use action_core as action;
 use color_eyre::eyre;
 use futures::Future;
 use futures::stream::{FuturesUnordered, StreamExt};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -30,12 +29,13 @@ use tokio::sync::watch;
 ///
 /// # Errors
 ///
-/// Returns an error when the options or Cargo metadata are invalid, dependency versions cannot be
-/// resolved, a selected package depends on an excluded package, or a package cannot be published.
+/// Returns an error when the options or Cargo metadata are invalid, an included or excluded name
+/// matches no package, dependency versions cannot be resolved, a selected package depends on a
+/// private one, or a package cannot be published.
 ///
 /// A failed `cargo publish` is repeated only when the failure passes by itself: the registry is
 /// unavailable or limits the rate, or its index does not list a local dependency yet.
-/// After any other failure nothing new starts.
+/// After any other failure no further package starts and nothing is retried.
 /// Calls that are already running finish, and the error names the packages that were published and
 /// those that were not.
 ///
@@ -53,7 +53,7 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
         .manifest_path(&manifest_path)
         .exec()?;
 
-    let mut packages: HashMap<PathBuf, Arc<Package>> = find_packages(&metadata, &options).collect();
+    let mut packages = find_packages(&metadata, &options)?;
     // For workspaces using `[workspace.dependencies]`, ensure local path
     // dependencies have explicit versions before we start publishing.
     let workspace_changed = update_workspace_dependencies(&metadata, &packages, &options).await?;
@@ -62,7 +62,7 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
         metadata = cargo_metadata::MetadataCommand::new()
             .manifest_path(&manifest_path)
             .exec()?;
-        packages = find_packages(&metadata, &options).collect();
+        packages = find_packages(&metadata, &options)?;
     }
     build_dag(&metadata, &packages, &options).await?;
 
@@ -123,7 +123,7 @@ fn package_list(packages: &[&Arc<Package>]) -> String {
 ///
 /// After a failure no further package is started, but the running ones finish: an upload that is cut
 /// off may still reach the registry.
-/// The receiver that `publish_package` gets turns true then, so that a package does not start again.
+/// The receiver that `publish_package` gets turns true then, so that it does not wait for a retry.
 /// Returns every failure.
 async fn publish_in_dependency_order<F, Fut>(
     mut ready: VecDeque<Arc<Package>>,
@@ -142,7 +142,7 @@ where
             match ready.pop_front() {
                 Some(p) if !p.should_publish => {
                     action::info!(
-                        "[{}@{}] skipping (publish=false)",
+                        "[{}@{}] skipping (not selected for publishing)",
                         p.inner.name,
                         p.inner.version
                     );

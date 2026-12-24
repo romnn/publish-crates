@@ -47,8 +47,8 @@ async fn prepare_package(
                 continue;
             }
 
-            // A published package cannot depend on a local package excluded from this run.
-            if !resolved.should_publish {
+            // No registry has a private package, so a published one cannot depend on it.
+            if !resolved.publishable {
                 eyre::bail!(
                     "{}: cannot publish because dependency {} will not be published",
                     &package.inner.name,
@@ -72,15 +72,17 @@ async fn prepare_package(
                 }
             }
 
-            package
-                .deps
-                .write()
-                .insert(resolved.inner.name.to_string(), resolved.clone());
-
-            resolved
-                .dependants
-                .write()
-                .insert(package.inner.name.to_string(), package.clone());
+            // A dependency that is not selected has to be on the registry already, as Cargo checks.
+            if resolved.should_publish {
+                package
+                    .deps
+                    .write()
+                    .insert(resolved.inner.name.to_string(), resolved.clone());
+                resolved
+                    .dependants
+                    .write()
+                    .insert(package.inner.name.to_string(), package.clone());
+            }
         }
 
         let is_dev_dependency = dependency.kind == DependencyKind::Development;
@@ -453,6 +455,49 @@ mod tests {
             error.to_string(),
             "consumer: cannot publish because dependency test-support will not be published"
         );
+    }
+
+    /// Publishes a package without its sibling, which the registry may have already.
+    #[tokio::test]
+    async fn unselected_dependency_does_not_order_packages() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let workspace_manifest_path = temp.path().join("Cargo.toml");
+        std::fs::write(
+            &workspace_manifest_path,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/foo", "crates/consumer"]
+                resolver = "2"
+            "#},
+        )
+        .expect("workspace manifest must be written");
+        write_member(temp.path(), "foo", "");
+        write_member(
+            temp.path(),
+            "consumer",
+            indoc! {r#"
+                [dependencies]
+                foo = { path = "../foo", version = "1.2.3" }
+            "#},
+        );
+
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&workspace_manifest_path)
+            .exec()
+            .expect("workspace metadata must load");
+        let mut options = options(workspace_manifest_path);
+        options.include = Some(vec!["consumer".to_string()]);
+        let packages = package_map(&metadata, &options);
+
+        super::build_dag(&metadata, &packages, &options)
+            .await
+            .expect("an unselected dependency must not block publication");
+
+        let consumer = packages
+            .values()
+            .find(|package| package.inner.name == "consumer")
+            .expect("consumer package must be present");
+        assert!(consumer.ready(), "nothing in this run comes first");
     }
 
     /// Rejects private local packages used as production dependencies.

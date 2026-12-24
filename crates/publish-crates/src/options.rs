@@ -8,6 +8,9 @@ use tokio::time::Duration;
 #[derive(Debug)]
 pub struct Options {
     /// Path to a package or workspace directory, or directly to its `Cargo.toml`.
+    ///
+    /// The path of a workspace member selects that package alone.
+    /// The path of the workspace root selects every member, also when the root is a package itself.
     pub path: PathBuf,
 
     /// Registry token passed to Cargo as `CARGO_REGISTRY_TOKEN`.
@@ -42,14 +45,16 @@ pub struct Options {
     /// Unless [`Self::dry_run`] is enabled, this updates affected Cargo manifests.
     pub resolve_versions: bool,
 
-    /// Workspace package names eligible for publishing.
+    /// Names of the packages to publish.
     ///
-    /// [`None`] or an empty list includes every publishable workspace package.
+    /// [`None`] or an empty list includes every publishable package at [`Self::path`].
+    /// A name that matches none of them is an error.
     pub include: Option<Vec<String>>,
 
-    /// Workspace package names excluded from publishing.
+    /// Names of the packages not to publish.
     ///
     /// Exclusion takes precedence over [`Self::include`].
+    /// A name that matches no package of the workspace is an error.
     pub exclude: Option<Vec<String>>,
 
     /// Maximum retries after the initial attempt for a failure that passes by itself.
@@ -68,6 +73,8 @@ pub struct Options {
     /// Additional arguments passed to every `cargo publish` invocation.
     ///
     /// Each element is passed as one argument, without shell interpretation.
+    /// Arguments that select packages or a manifest, such as `--package` or `--workspace`, are an
+    /// error, because [`Self::path`], [`Self::include`] and [`Self::exclude`] decide that.
     pub extra_args: Vec<String>,
 }
 
@@ -75,6 +82,23 @@ impl Options {
     pub(crate) fn validate(&self) -> eyre::Result<()> {
         if self.concurrency_limit == Some(0) {
             eyre::bail!("concurrency limit must be greater than zero");
+        }
+        // Cargo would publish what these select in addition to the package that each call names.
+        if let Some(argument) = self.extra_args.iter().find(|argument| {
+            let (name, _) = argument.split_once('=').unwrap_or((argument, ""));
+            let selects_packages = [
+                "--package",
+                "--workspace",
+                "--all",
+                "--exclude",
+                "--manifest-path",
+            ];
+            selects_packages.contains(&name) || name.starts_with("-p")
+        }) {
+            eyre::bail!(
+                "cannot forward {argument} to cargo publish: select packages by path, include and \
+                 exclude"
+            );
         }
         Ok(())
     }
@@ -87,6 +111,23 @@ mod tests {
     use similar_asserts::assert_eq as sim_assert_eq;
 
     use crate::test_support::options;
+
+    /// Refuses forwarded arguments that would publish more than the selected packages.
+    #[test]
+    fn rejects_forwarded_package_selection() {
+        for (argument, is_rejected) in [
+            ("-p", true),
+            ("-pinternal", true),
+            ("--package=internal", true),
+            ("--workspace", true),
+            ("--manifest-path", true),
+            ("--registry", false),
+        ] {
+            let mut options = options(PathBuf::from("Cargo.toml"));
+            options.extra_args = vec![argument.to_string()];
+            sim_assert_eq!(options.validate().is_err(), is_rejected, "{argument}");
+        }
+    }
 
     #[test]
     fn rejects_zero_concurrency_limit() {

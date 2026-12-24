@@ -201,3 +201,28 @@ fn publishes_dependencies_first_to_a_private_registry() -> eyre::Result<()> {
     }
     Ok(())
 }
+
+/// Leaves an excluded member out, although the workspace publishes it by default with its root package.
+#[test]
+fn a_root_package_is_published_without_the_default_members() -> eyre::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let workspace = workspace.path();
+    write_package(
+        workspace,
+        "app",
+        indoc! {r#"
+            [workspace]
+            members = ["crates/*"]
+            default-members = [".", "crates/*"]
+        "#},
+    )?;
+    write_package(&workspace.join("crates/internal"), "internal", "")?;
+    let registry = Registry::start()?;
+
+    let output = registry.publish(workspace, &["--exclude", "internal"])?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    sim_assert_eq!(registry.uploaded(), ["app"]);
+    Ok(())
+}

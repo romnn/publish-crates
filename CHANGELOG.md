@@ -17,5 +17,12 @@
   network failures and a local dependency that the index does not list yet are retried. A compile
   error, an uncommitted change or a missing token no longer waits five minutes per attempt. The
   library no longer exports `PublishError`, which no function returned.
-- **After a failure, uploads that are already running finish.** Nothing new starts, also no retry, and
-  the error lists the packages that were published and those that were not.
+- **After a failure, uploads that are already running finish.** No other package starts and nothing is
+  retried, and the error lists the packages that were published and those that were not.
+- **Only the selected packages are published.** A root package no longer publishes the workspace's
+  default members with it, and the path of a workspace member selects that package alone. A name to
+  include or exclude that matches no package stops the run before anything is published, and so does a
+  forwarded argument that selects packages, such as `--package` or `--workspace`. A selected package
+  may depend on one that is not selected, as long as the registry has it already.
+- **The command line splits package names at commas.** `--include core,cli` and
+  `PUBLISH_CRATES_INCLUDE_PACKAGES=core,cli` name two packages, as in the action.

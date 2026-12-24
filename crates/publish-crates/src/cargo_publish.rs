@@ -74,7 +74,7 @@ impl Package {
     /// Unless `caller_chose_publish_age` is set, a local dependency that the registry's
     /// `min-publish-age` rejects is allowed for one more attempt that does not count as a retry.
     ///
-    /// Once `run_failed` turns true, no further attempt starts.
+    /// Once `run_failed` turns true, the wait for a retry ends with the last failure.
     pub async fn attempt_publish(
         &self,
         mut cmd: async_process::Command,
@@ -169,7 +169,8 @@ impl Package {
         action::info!("[{}@{}] publishing", self.inner.name, self.inner.version);
 
         let mut cmd = Command::new("cargo");
-        cmd.arg("publish");
+        // In a workspace root, the directory alone would select the workspace's default members.
+        cmd.args(["publish", "--package", &self.inner.name]);
 
         if options.no_verify {
             cmd.arg("--no-verify");
