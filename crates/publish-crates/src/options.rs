@@ -52,7 +52,10 @@ pub struct Options {
     /// Exclusion takes precedence over [`Self::include`].
     pub exclude: Option<Vec<String>>,
 
-    /// Maximum retries after the initial attempt for an intermittent publishing error.
+    /// Maximum retries after the initial attempt for a failure that passes by itself.
+    ///
+    /// Such a failure is a registry that is unavailable or limits the rate, or an index that does not
+    /// list a local dependency yet.
     ///
     /// [`None`] uses twice the number of discovered workspace packages.
     pub max_retries: Option<usize>,

@@ -24,7 +24,7 @@
 
 `publish-crates` publishes Cargo workspace packages in dependency order. Independent packages can
 publish concurrently; a package with local path dependencies waits until those dependencies are
-available on crates.io.
+in the registry's index.
 
 The repository provides:
 

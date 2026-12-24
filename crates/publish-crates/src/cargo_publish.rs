@@ -2,8 +2,8 @@
 
 use crate::Options;
 use crate::diagnostics::{
-    INCOMPATIBLE_PUBLISH_AGE_ENV, PublishError, TooNewDependency, classify_publish_error,
-    is_already_published, too_new_dependency,
+    INCOMPATIBLE_PUBLISH_AGE_ENV, TooNewDependency, is_already_published, registry_backoff,
+    too_new_dependency, unresolved_dependency,
 };
 use crate::package::Package;
 use action_core as action;
@@ -54,6 +54,20 @@ impl Package {
         )
     }
 
+    /// Returns how long to wait before another attempt, or `None` when waiting cannot help.
+    ///
+    /// Besides a registry failure, this covers a local dependency from this run that the registry's
+    /// index does not list yet.
+    fn retry_delay(&self, stderr: &str) -> Option<Duration> {
+        registry_backoff(stderr).or_else(|| {
+            let dependency = unresolved_dependency(stderr)?;
+            self.deps
+                .read()
+                .contains_key(dependency)
+                .then_some(Duration::from_mins(5))
+        })
+    }
+
     /// Runs `cmd` until it publishes the package, retrying intermittent registry failures.
     ///
     /// Unless `caller_chose_publish_age` is set, a local dependency that the registry's
@@ -92,14 +106,6 @@ impl Package {
             action::warning!("{}", &stdout);
             action::warning!("{}", &stderr);
 
-            // Treat manifest verification failures as fatal so we don't retry
-            // for hours on static configuration problems.
-            if stderr.contains(
-                "all dependencies must have a version requirement specified when publishing.",
-            ) {
-                return Err(self.failure(&stderr));
-            }
-
             if let Some(rejected) = too_new_dependency(&stderr) {
                 if !caller_chose_publish_age
                     && !allows_too_new_dependencies
@@ -124,40 +130,11 @@ impl Package {
                 return Ok(());
             }
 
-            let error = classify_publish_error(&stderr);
-            let wait_duration = match error {
-                PublishError::Fatal(_) => return Err(self.failure(&stderr)),
-                PublishError::Retryable(code) => {
-                    action::warning!(
-                        "[{}@{}] intermittent failure: {} {}",
-                        self.inner.name,
-                        self.inner.version,
-                        code.as_u16(),
-                        code.canonical_reason().unwrap_or_default(),
-                    );
-                    match code {
-                        http::StatusCode::TOO_MANY_REQUESTS => {
-                            // Rate limits back off for ten minutes to respect registry throttling.
-                            std::time::Duration::from_mins(10)
-                        }
-                        // Other retryable failures use a five-minute backoff.
-                        _ => std::time::Duration::from_mins(5),
-                    }
-                }
-                PublishError::Unknown => {
-                    action::warning!(
-                        "[{}@{}] unknown failure",
-                        self.inner.name,
-                        self.inner.version,
-                    );
-                    // Unknown failures use a five-minute backoff before another attempt.
-                    std::time::Duration::from_mins(5)
-                }
-            };
-
-            if attempt > max_retries {
+            // Only a failure that passes by itself is worth another attempt.
+            let Some(wait_duration) = self.retry_delay(&stderr).filter(|_| attempt <= max_retries)
+            else {
                 return Err(self.failure(&stderr));
-            }
+            };
 
             let next_attempt = std::time::SystemTime::now() + wait_duration;
             action::warning!(
@@ -223,29 +200,13 @@ impl Package {
             return Ok(self);
         }
 
-        // Dependants can publish only after the registry serves this exact version.
-        self.wait_package_available(None).await?;
-
+        // Cargo has already waited for the registry's index to list this version.
         let publish_delay = options
             .publish_delay
             .unwrap_or_else(|| Duration::from_secs(30));
         sleep(publish_delay).await;
 
-        // Only the workspace's own entries: re-resolving its third-party dependencies here can fail
-        // under the registry's `min-publish-age`, when every matching release is yanked or too new.
-        let mut cmd = Command::new("cargo");
-        cmd.args(["update", "--workspace"]);
-        cmd.current_dir(&self.path);
-        let output = cmd.output().await?;
-        if !output.status.success() {
-            eyre::bail!(
-                "failed to refresh the lockfile after publishing {}@{}: {}",
-                self.inner.name,
-                self.inner.version,
-                String::from_utf8_lossy(&output.stderr),
-            );
-        }
-
+        // This makes dependants ready, so it comes after the delay.
         *self.published.lock() = true;
         action::info!(
             "[{}@{}] published successfully",
@@ -318,7 +279,7 @@ mod tests {
             package.attempt_publish(cmd, max_retries, caller_chose_publish_age),
         )
         .await
-        .expect("a min-publish-age rejection must not wait for a retry")
+        .expect("a permanent failure must not wait for a retry")
     }
 
     /// Returns each line the stand-in recorded in `log`, in order.
@@ -372,6 +333,36 @@ mod tests {
                 "{case}: error must name the age policy: {error}"
             );
             sim_assert_eq!(recorded(&log), ["strict"], "{case}");
+        }
+    }
+
+    /// Fails at once when no wait can help, although retries are left.
+    #[tokio::test]
+    async fn permanent_failure_is_not_retried() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let consumer = consumer_of_local_foo(temp.path()).await;
+        let log = temp.path().join("runs.log");
+
+        let stub = publish_stub(&log, "error: could not compile `consumer`", None);
+        let result = attempt_bounded(&consumer, stub, 1, false).await;
+
+        assert!(result.is_err(), "a compile error must fail publishing");
+        sim_assert_eq!(recorded(&log), ["strict"]);
+    }
+
+    /// Waits for a missing dependency only when this run publishes it.
+    #[tokio::test]
+    async fn waits_for_the_index_to_list_a_local_dependency() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let consumer = consumer_of_local_foo(temp.path()).await;
+
+        for (dependency, waits) in [("foo", true), ("serde", false)] {
+            let stderr = format!("error: no matching package named `{dependency}` found");
+            sim_assert_eq!(
+                consumer.retry_delay(&stderr).is_some(),
+                waits,
+                "{dependency}"
+            );
         }
     }
 
