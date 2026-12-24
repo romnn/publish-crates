@@ -43,6 +43,17 @@ impl Package {
         true
     }
 
+    /// Describes a failed publish by the package and Cargo's own message.
+    ///
+    /// The command is left out, because its arguments and environment can hold a registry token.
+    fn failure(&self, stderr: &str) -> eyre::Report {
+        eyre::eyre!(
+            "failed to publish {}@{}: {stderr}",
+            self.inner.name,
+            self.inner.version,
+        )
+    }
+
     /// Runs `cmd` until it publishes the package, retrying intermittent registry failures.
     ///
     /// Unless `caller_chose_publish_age` is set, a local dependency that the registry's
@@ -86,11 +97,7 @@ impl Package {
             if stderr.contains(
                 "all dependencies must have a version requirement specified when publishing.",
             ) {
-                eyre::bail!(
-                    "command {:?} failed due to manifest verification error: {}",
-                    cmd,
-                    stderr
-                );
+                return Err(self.failure(&stderr));
             }
 
             if let Some(rejected) = too_new_dependency(&stderr) {
@@ -105,11 +112,11 @@ impl Package {
                     continue;
                 }
                 eyre::bail!(
-                    "command {:?} failed because dependency {} is newer than the registry's \
-                     min-publish-age, which retrying cannot change: {}",
-                    cmd,
+                    "failed to publish {}@{} because dependency {} is newer than the registry's \
+                     min-publish-age, which retrying cannot change: {stderr}",
+                    self.inner.name,
+                    self.inner.version,
                     rejected.package,
-                    stderr
                 );
             }
 
@@ -119,9 +126,7 @@ impl Package {
 
             let error = classify_publish_error(&stderr);
             let wait_duration = match error {
-                PublishError::Fatal(_) => {
-                    eyre::bail!("command {:?} failed: {}", cmd, stderr);
-                }
+                PublishError::Fatal(_) => return Err(self.failure(&stderr)),
                 PublishError::Retryable(code) => {
                     action::warning!(
                         "[{}@{}] intermittent failure: {} {}",
@@ -151,7 +156,7 @@ impl Package {
             };
 
             if attempt > max_retries {
-                eyre::bail!("command {:?} failed: {}", cmd, stderr);
+                return Err(self.failure(&stderr));
             }
 
             let next_attempt = std::time::SystemTime::now() + wait_duration;
@@ -233,7 +238,12 @@ impl Package {
         cmd.current_dir(&self.path);
         let output = cmd.output().await?;
         if !output.status.success() {
-            eyre::bail!("command {:?} failed", cmd);
+            eyre::bail!(
+                "failed to refresh the lockfile after publishing {}@{}: {}",
+                self.inner.name,
+                self.inner.version,
+                String::from_utf8_lossy(&output.stderr),
+            );
         }
 
         *self.published.lock() = true;
@@ -382,6 +392,26 @@ mod tests {
             .await
             .expect("an already published version must count as published");
         sim_assert_eq!(recorded(&log), ["strict"]);
+    }
+
+    /// Reports the package and Cargo's own message, never the arguments or environment of the call.
+    #[tokio::test]
+    async fn failure_names_the_package_instead_of_the_command() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let consumer = consumer_of_local_foo(temp.path()).await;
+        let stderr = "error: the remote server responded with an error (status 403 Forbidden)";
+        let mut stub = publish_stub(&temp.path().join("runs.log"), stderr, None);
+        stub.args(["--token", "argument-token"])
+            .env("CARGO_REGISTRY_TOKEN", "environment-token");
+
+        let error = attempt_bounded(&consumer, stub, 0, false)
+            .await
+            .expect_err("a rejected upload must fail publishing");
+
+        sim_assert_eq!(
+            error.to_string(),
+            format!("failed to publish consumer@1.2.3: {stderr}\n")
+        );
     }
 
     /// Reports a dry run that fails after the override, despite its duplicate warning.
