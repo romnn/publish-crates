@@ -1,8 +1,80 @@
-//! Lookup and editing of dependency entries in a package manifest.
+//! Lookup and temporary editing of dependency entries in manifests.
 
+use action_core as action;
 use cargo_metadata::DependencyKind;
+use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
 use cargo_metadata::cargo_platform::Platform;
-use color_eyre::eyre;
+use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
+use parking_lot::Mutex;
+use std::io::Write as _;
+
+/// The edits that this run has made to manifests, to undo when it ends.
+#[derive(Default)]
+pub(crate) struct ManifestEdits {
+    edits: Mutex<Vec<ManifestEdit>>,
+}
+
+struct ManifestEdit {
+    path: Utf8PathBuf,
+    original: String,
+    edited: String,
+}
+
+impl ManifestEdits {
+    /// Writes `edited` to the manifest at `path` and remembers its `original` content.
+    pub(crate) fn write(
+        &self,
+        path: Utf8PathBuf,
+        original: String,
+        edited: &toml_edit::DocumentMut,
+    ) -> eyre::Result<()> {
+        action::info!("updating {path}");
+        let edited = edited.to_string();
+        action::debug!("{edited}");
+        replace_file(&path, &edited).wrap_err_with(|| format!("failed to update {path}"))?;
+        self.edits.lock().push(ManifestEdit {
+            path,
+            original,
+            edited,
+        });
+        Ok(())
+    }
+
+    /// Puts every edited manifest back as it was.
+    ///
+    /// Where that is not possible, the versions stay resolved, which is only worth a warning.
+    pub(crate) fn restore(self) {
+        // The last edit goes first, because a workspace manifest that is a package too has two.
+        for edit in self.edits.into_inner().into_iter().rev() {
+            if let Err(err) = edit.undo() {
+                action::warning!("{} keeps the resolved versions: {err:#}", edit.path);
+            }
+        }
+    }
+}
+
+impl ManifestEdit {
+    fn undo(&self) -> eyre::Result<()> {
+        // Never overwrite a change that someone made during the run.
+        if std::fs::read_to_string(&self.path)? != self.edited {
+            eyre::bail!("it was changed during the run");
+        }
+        replace_file(&self.path, &self.original)
+    }
+}
+
+/// Replaces the content of a file in one step, so that a failure leaves the file as it was.
+fn replace_file(path: &Utf8Path, content: &str) -> eyre::Result<()> {
+    // The file behind a symbolic link is replaced, not the link.
+    let path = path.canonicalize_utf8()?;
+    let directory = path.parent().ok_or_eyre("the file has no directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(content.as_bytes())?;
+    file.as_file()
+        .set_permissions(std::fs::metadata(&path)?.permissions())?;
+    file.persist(&path)?;
+    Ok(())
+}
 
 pub(crate) fn update_dependency_version(
     manifest: &mut toml_edit::DocumentMut,
@@ -157,4 +229,58 @@ pub(crate) fn dependency_declaration(
         has_version,
         inherits_workspace,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManifestEdits;
+    use cargo_metadata::camino::Utf8PathBuf;
+    use color_eyre::eyre;
+    use similar_asserts::assert_eq as sim_assert_eq;
+
+    /// Undoes two edits of one file, but never a change that someone else made to it.
+    #[test]
+    fn restores_only_what_the_run_has_written() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = Utf8PathBuf::try_from(temp.path().join("Cargo.toml"))?;
+
+        for (change, expected) in [(None, "a = 1\n"), (Some("b = 1\n"), "b = 1\n")] {
+            std::fs::write(&path, "a = 1\n")?;
+            let edits = ManifestEdits::default();
+            for (original, edited) in [("a = 1\n", "a = 2\n"), ("a = 2\n", "a = 3\n")] {
+                edits.write(path.clone(), original.to_string(), &edited.parse()?)?;
+            }
+            if let Some(change) = change {
+                std::fs::write(&path, change)?;
+            }
+
+            edits.restore();
+            sim_assert_eq!(std::fs::read_to_string(&path)?, expected);
+        }
+        Ok(())
+    }
+
+    /// Keeps a symbolic link and the permissions of the file behind it.
+    #[cfg(unix)]
+    #[test]
+    fn replaces_the_content_and_nothing_else() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("shared.toml");
+        std::fs::write(&file, "a = 1\n")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+        let link = Utf8PathBuf::try_from(temp.path().join("Cargo.toml"))?;
+        std::os::unix::fs::symlink(&file, &link)?;
+
+        super::replace_file(&link, "a = 2\n")?;
+
+        assert!(link.is_symlink(), "the link must stay");
+        sim_assert_eq!(std::fs::read_to_string(&file)?, "a = 2\n");
+        sim_assert_eq!(
+            std::fs::metadata(&file)?.permissions().mode() & 0o777,
+            0o644
+        );
+        Ok(())
+    }
 }

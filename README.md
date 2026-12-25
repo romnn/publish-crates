@@ -52,6 +52,12 @@ Run against the current workspace:
 cargo publish-crates --dry-run
 ```
 
+A dry run packages every package and builds it against the others, without uploading anything. A real
+run makes the same check before its first upload, so that an error in one package is found while none
+is published. The check builds from scratch, and needs Cargo 1.93 or newer. Give every changed package
+a new version: one whose version the registry already has is checked as it is now, but not uploaded
+again.
+
 Select packages by Cargo package name. Exclusions take precedence over inclusions, and a name that
 matches no package is an error:
 
@@ -72,6 +78,8 @@ packages, such as `--package` or `--workspace`:
 cargo publish-crates -- --registry private
 ```
 
+All packages of one run go to the same registry.
+
 The corresponding environment variables use the `PUBLISH_CRATES_` prefix, such as
 `PUBLISH_CRATES_DRY_RUN`, `PUBLISH_CRATES_REGISTRY_TOKEN`, and
 `PUBLISH_CRATES_CONCURRENCY_LIMIT`.
@@ -90,14 +98,16 @@ publish-crates = { path = "../publish-crates" }
 publish-crates = { path = "../publish-crates", version = "=0.0.29" }
 ```
 
-This updates package manifests and path-only entries in `[workspace.dependencies]`. Combine it with
-`--dry-run` to inspect the dependency graph without modifying manifests; packages with unresolved
-local dependencies cannot run Cargo's own dry-run until those versions are written.
+The versions are written into package manifests and `[workspace.dependencies]` while the run lasts,
+and the manifests are put back when it ends. After an interrupted run the versions are still there.
+Cargo has to accept those edits, so the run first stops at any other uncommitted change in the
+packages. Forward `--allow-dirty` to publish such changes.
 
-With this option, normal and build dependencies are always resolved. Development dependencies are
-resolved when the package they point to can be published, preserving packaged tests and examples. A
-versionless development dependency on a package with `publish = false` remains path-only, so Cargo
-omits it from the published manifest; other dependencies on private local packages are rejected.
+A development dependency without a version stays as it is: Cargo omits it from the published
+manifest, so it may point to a private package, to a dependant, or to the package itself. An entry in
+`[workspace.dependencies]` that a normal or build dependency uses receives a version for every member
+that inherits it, so declare such a development dependency by its `path` when two packages would
+otherwise depend on each other. Any other dependency on a private local package is rejected.
 
 ## Minimum publish age
 

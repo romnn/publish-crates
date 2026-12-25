@@ -39,6 +39,9 @@ semver = "1"
 cargo_metadata = "0"
 toml_edit = "0"
 
+# Build directory of the check before the first upload
+tempfile.workspace = true
+
 # Plain text of styled Cargo output
 strip-ansi-escapes = "0.2"
 
@@ -54,4 +57,3 @@ async-process = "2"
 [dev-dependencies]
 indoc.workspace = true
 similar-asserts.workspace = true
-tempfile.workspace = true

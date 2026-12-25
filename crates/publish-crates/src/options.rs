@@ -18,11 +18,11 @@ pub struct Options {
     /// A value of [`None`] leaves Cargo's existing credentials and environment unchanged.
     pub registry_token: Option<String>,
 
-    /// Runs Cargo's publishing checks without uploading packages.
+    /// Stops after the checks that precede the first upload.
     ///
-    /// Manifests are not modified in this mode. When [`Self::resolve_versions`] is enabled for a
-    /// package with local dependencies, Cargo's dry-run is skipped because the resolved versions
-    /// exist only in memory.
+    /// Cargo packages every selected package and, unless [`Self::no_verify`] is set, builds it
+    /// against the others.
+    /// For crates.io, a missing description or license is an error too.
     pub dry_run: bool,
 
     /// Delay after a package becomes available before publishing its dependants.
@@ -38,11 +38,13 @@ pub struct Options {
     /// A local dependency such as `{ path = "../some/path" }` receives the version of the package
     /// at that path. Existing version requirements are also replaced.
     ///
-    /// Versionless development dependencies on packages with `publish = false` remain path-only,
-    /// so Cargo omits them from the published manifest. Other private local dependencies prevent
-    /// publication.
+    /// Development dependencies without a version remain path-only, so Cargo omits them from the
+    /// published manifest.
+    /// Any other dependency on a private local package, one with `publish = false`, is an error.
     ///
-    /// Unless [`Self::dry_run`] is enabled, this updates affected Cargo manifests.
+    /// The versions are written into the affected manifests while the run lasts.
+    /// Because Cargo then has to accept changed manifests, uncommitted changes are refused before,
+    /// unless `--allow-dirty` is among [`Self::extra_args`].
     pub resolve_versions: bool,
 
     /// Names of the packages to publish.
@@ -79,6 +81,13 @@ pub struct Options {
 }
 
 impl Options {
+    /// Returns whether the caller lets Cargo publish uncommitted changes.
+    pub(crate) fn allows_dirty(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|argument| argument == "--allow-dirty")
+    }
+
     pub(crate) fn validate(&self) -> eyre::Result<()> {
         if self.concurrency_limit == Some(0) {
             eyre::bail!("concurrency limit must be greater than zero");

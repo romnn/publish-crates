@@ -80,7 +80,8 @@ pub(crate) async fn consumer_of_local_foo(
     let mut options = options(workspace_manifest_path);
     options.resolve_versions = true;
     let packages = package_map(&metadata, &options);
-    crate::graph::build_dag(&metadata, &packages, &options)
+    let edits = crate::manifest::ManifestEdits::default();
+    crate::graph::build_dag(&metadata, &packages, &options, &edits)
         .await
         .expect("dependency graph must resolve");
 

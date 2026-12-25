@@ -1,9 +1,8 @@
 //! Validation of local dependencies and construction of the publishing graph.
 
 use crate::Options;
-use crate::manifest::{dependency_declaration, update_dependency_version};
-use crate::package::Package;
-use action_core as action;
+use crate::manifest::{ManifestEdits, dependency_declaration, update_dependency_version};
+use crate::package::{Package, package_list};
 use cargo_metadata::DependencyKind;
 use color_eyre::{Section, eyre};
 use futures::stream::{self, StreamExt};
@@ -16,21 +15,16 @@ async fn prepare_package(
     workspace_manifest: &toml_edit::DocumentMut,
     packages: &HashMap<PathBuf, Arc<Package>>,
     options: &Options,
+    edits: &ManifestEdits,
 ) -> eyre::Result<()> {
     use toml_edit::DocumentMut;
-    let manifest = tokio::fs::read_to_string(&package.inner.manifest_path).await?;
-    let mut manifest = manifest.parse::<DocumentMut>()?;
+    let original = tokio::fs::read_to_string(&package.inner.manifest_path).await?;
+    let mut manifest = original.parse::<DocumentMut>()?;
     let mut need_update = false;
 
     for dependency in &package.inner.dependencies {
         let mut dependency_version = dependency.req.clone();
         if let Some(path) = dependency.path.as_ref().map(PathBuf::from) {
-            // Resolve every local dependency, even if it already has a version requirement.
-            let resolved = packages.get(&path).ok_or(eyre::eyre!(
-                "{}: could not resolve local dependency {}",
-                &package.inner.name,
-                path.display()
-            ))?;
             let declaration = dependency_declaration(
                 &manifest,
                 workspace_manifest,
@@ -38,14 +32,18 @@ async fn prepare_package(
                 dependency,
             )?;
 
-            // Cargo omits versionless development dependencies from published manifests,
-            // which lets published packages keep private workspace-only test support.
-            if dependency.kind == DependencyKind::Development
-                && !declaration.has_version
-                && !resolved.publishable
-            {
+            // Cargo omits versionless development dependencies from published manifests, so they
+            // may point to private packages, to dependants, or to the package itself.
+            if dependency.kind == DependencyKind::Development && !declaration.has_version {
                 continue;
             }
+
+            // Resolve every other local dependency, even if it already has a version requirement.
+            let resolved = packages.get(&path).ok_or(eyre::eyre!(
+                "{}: could not resolve local dependency {}",
+                &package.inner.name,
+                path.display()
+            ))?;
 
             // No registry has a private package, so a published one cannot depend on it.
             if !resolved.publishable {
@@ -99,23 +97,8 @@ async fn prepare_package(
         }
     }
 
-    // Dry-runs validate the edits in memory without modifying the checkout.
-    if !options.dry_run && need_update {
-        use tokio::io::AsyncWriteExt;
-        action::debug!("{}", &manifest.to_string());
-        action::info!(
-            "[{}@{}] updating {}",
-            package.inner.name,
-            package.inner.version,
-            package.inner.manifest_path
-        );
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&package.inner.manifest_path)
-            .await?;
-        file.write_all(manifest.to_string().as_bytes()).await?;
-        file.flush().await?;
+    if need_update {
+        edits.write(package.inner.manifest_path.clone(), original, &manifest)?;
     }
 
     Ok(())
@@ -125,20 +108,53 @@ pub(crate) async fn build_dag(
     metadata: &cargo_metadata::Metadata,
     packages: &HashMap<PathBuf, Arc<Package>>,
     options: &Options,
+    edits: &ManifestEdits,
 ) -> eyre::Result<()> {
     let workspace_manifest = tokio::fs::read_to_string(metadata.workspace_root.join("Cargo.toml"))
         .await?
         .parse::<toml_edit::DocumentMut>()?;
     let packages_iter = packages.values().filter(|package| package.should_publish);
     let results: Vec<_> = stream::iter(packages_iter)
-        .map(|package| prepare_package(package, &workspace_manifest, packages, options))
+        .map(|package| prepare_package(package, &workspace_manifest, packages, options, edits))
         .buffer_unordered(8)
         .collect()
         .await;
 
     // Report any package error only after the bounded concurrent validation finishes.
     results.into_iter().collect::<eyre::Result<Vec<_>>>()?;
-    Ok(())
+    refuse_cycles(packages)
+}
+
+/// Refuses packages that depend on each other, because none of them can be uploaded first.
+fn refuse_cycles(packages: &HashMap<PathBuf, Arc<Package>>) -> eyre::Result<()> {
+    // Drop packages without a remaining dependency or dependant until only cycles are left.
+    let mut remaining: HashMap<&str, &Arc<Package>> = packages
+        .values()
+        .map(|package| (package.inner.name.as_str(), package))
+        .collect();
+    loop {
+        let linked: HashMap<_, _> = remaining
+            .iter()
+            .filter(|(_, package)| {
+                let is_remaining = |name: &String| remaining.contains_key(name.as_str());
+                package.deps.read().keys().any(is_remaining)
+                    && package.dependants.read().keys().any(is_remaining)
+            })
+            .map(|(name, package)| (*name, *package))
+            .collect();
+        if linked.is_empty() {
+            return Ok(());
+        }
+        if linked.len() == remaining.len() {
+            break;
+        }
+        remaining = linked;
+    }
+    Err(eyre::eyre!(
+        "these packages depend on each other, so none can be published first: {}",
+        package_list(remaining.into_values())
+    )
+    .suggestion("declare a development dependency by its path alone, and Cargo leaves it out of the published manifest"))
 }
 
 #[cfg(test)]
@@ -146,6 +162,7 @@ mod tests {
     use indoc::indoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
+    use crate::manifest::ManifestEdits;
     use crate::test_support::{options, package_map, write_member};
 
     /// Versions normal and build dependencies, including renamed manifest keys.
@@ -184,7 +201,7 @@ mod tests {
         options.resolve_versions = true;
         let packages = package_map(&metadata, &options);
 
-        super::build_dag(&metadata, &packages, &options)
+        super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
             .expect("dependency graph must resolve");
 
@@ -260,11 +277,15 @@ mod tests {
         options.resolve_versions = true;
         let packages = package_map(&metadata, &options);
 
-        let changed =
-            crate::workspace::update_workspace_dependencies(&metadata, &packages, &options)
-                .await
-                .expect("private development dependencies must not require versions");
-        super::build_dag(&metadata, &packages, &options)
+        let changed = crate::workspace::update_workspace_dependencies(
+            &metadata,
+            &packages,
+            &options,
+            &ManifestEdits::default(),
+        )
+        .await
+        .expect("private development dependencies must not require versions");
+        super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
             .expect("private development dependencies must not block publication");
 
@@ -291,27 +312,40 @@ mod tests {
         );
     }
 
-    /// Keeps directly declared path-only dev-dependencies on private packages untouched.
+    /// Leaves versionless dev-dependencies alone, whatever they point to.
     #[tokio::test]
-    async fn direct_path_only_private_dev_dependency_is_omitted() {
+    async fn path_only_dev_dependencies_are_omitted_from_publish_graph() {
         let temp = tempfile::tempdir().expect("temporary workspace must be created");
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
             &workspace_manifest_path,
             indoc! {r#"
                 [workspace]
-                members = ["crates/test-util", "crates/consumer"]
+                members = ["crates/private", "crates/dependant", "crates/consumer"]
+                exclude = ["crates/outside"]
                 resolver = "2"
             "#},
         )
         .expect("workspace manifest must be written");
-        write_member(temp.path(), "test-util", "publish = false\n");
+        write_member(temp.path(), "private", "publish = false\n");
+        write_member(temp.path(), "outside", "");
+        write_member(
+            temp.path(),
+            "dependant",
+            indoc! {r#"
+                [dependencies]
+                consumer = { path = "../consumer" }
+            "#},
+        );
         write_member(
             temp.path(),
             "consumer",
             indoc! {r#"
                 [dev-dependencies]
-                test-util = { path = "../test-util" }
+                private = { path = "../private" }
+                outside = { path = "../outside" }
+                dependant = { path = "../dependant" }
+                consumer = { path = "." }
             "#},
         );
         let consumer_manifest_path = temp
@@ -330,9 +364,9 @@ mod tests {
         options.resolve_versions = true;
         let packages = package_map(&metadata, &options);
 
-        super::build_dag(&metadata, &packages, &options)
+        super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
-            .expect("private development dependencies must not block publication");
+            .expect("versionless development dependencies must not block publication");
 
         let consumer = packages
             .values()
@@ -346,9 +380,9 @@ mod tests {
         );
     }
 
-    /// Versions target-specific publishable dev-dependencies and preserves their ordering.
+    /// Resolves a target-specific dev-dependency that declares a version, and preserves its ordering.
     #[tokio::test]
-    async fn target_publishable_dev_dependency_is_versioned_and_ordered() {
+    async fn target_dev_dependency_with_a_version_is_resolved_and_ordered() {
         let temp = tempfile::tempdir().expect("temporary workspace must be created");
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
@@ -368,7 +402,7 @@ mod tests {
             "consumer",
             indoc! {r#"
                 [target.'cfg(target_os="linux")'.dev-dependencies]
-                test-support = { path = "../test-support" }
+                test-support = { path = "../test-support", version = "1" }
             "#},
         );
 
@@ -380,7 +414,7 @@ mod tests {
         options.resolve_versions = true;
         let packages = package_map(&metadata, &options);
 
-        super::build_dag(&metadata, &packages, &options)
+        super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
             .expect("publishable development dependency must resolve");
 
@@ -412,6 +446,67 @@ mod tests {
                 .get("version")
                 .and_then(toml_edit::Item::as_str),
             Some("=1.2.3")
+        );
+    }
+
+    /// Names the packages of a cycle, but not those that only depend on it.
+    #[tokio::test]
+    async fn dependency_cycle_is_rejected() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let workspace_manifest_path = temp.path().join("Cargo.toml");
+        // The entry that `consumer` and `widget-macros` share receives a version for both.
+        std::fs::write(
+            &workspace_manifest_path,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/widget", "crates/widget-macros", "crates/consumer"]
+                resolver = "2"
+
+                [workspace.dependencies]
+                widget = { path = "crates/widget", version = "=1.2.3" }
+            "#},
+        )
+        .expect("workspace manifest must be written");
+        write_member(
+            temp.path(),
+            "widget",
+            indoc! {r#"
+                [dependencies]
+                widget-macros = { path = "../widget-macros", version = "=1.2.3" }
+            "#},
+        );
+        write_member(
+            temp.path(),
+            "widget-macros",
+            indoc! {"
+                [dev-dependencies]
+                widget.workspace = true
+            "},
+        );
+        write_member(
+            temp.path(),
+            "consumer",
+            indoc! {"
+                [dependencies]
+                widget.workspace = true
+            "},
+        );
+
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&workspace_manifest_path)
+            .exec()
+            .expect("workspace metadata must load");
+        let options = options(workspace_manifest_path);
+        let packages = package_map(&metadata, &options);
+
+        let error = super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
+            .await
+            .expect_err("packages that depend on each other cannot be published");
+
+        sim_assert_eq!(
+            error.to_string(),
+            "these packages depend on each other, so none can be published first: \
+             widget-macros@1.2.3, widget@1.2.3"
         );
     }
 
@@ -447,7 +542,7 @@ mod tests {
         options.resolve_versions = true;
         let packages = package_map(&metadata, &options);
 
-        let error = super::build_dag(&metadata, &packages, &options)
+        let error = super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
             .expect_err("versioned private development dependency must prevent publication");
 
@@ -489,7 +584,7 @@ mod tests {
         options.include = Some(vec!["consumer".to_string()]);
         let packages = package_map(&metadata, &options);
 
-        super::build_dag(&metadata, &packages, &options)
+        super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
             .expect("an unselected dependency must not block publication");
 
@@ -531,7 +626,7 @@ mod tests {
         let options = options(workspace_manifest_path);
         let packages = package_map(&metadata, &options);
 
-        let error = super::build_dag(&metadata, &packages, &options)
+        let error = super::build_dag(&metadata, &packages, &options, &ManifestEdits::default())
             .await
             .expect_err("private production dependencies must prevent publication");
 

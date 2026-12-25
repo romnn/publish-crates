@@ -35,6 +35,7 @@ mod graph;
 mod manifest;
 mod options;
 mod package;
+mod preflight;
 mod scheduler;
 #[cfg(test)]
 mod test_support;

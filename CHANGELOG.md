@@ -31,3 +31,15 @@
   may depend on one that is not selected, as long as the registry has it already.
 - **The command line splits package names at commas.** `--include core,cli` and
   `PUBLISH_CRATES_INCLUDE_PACKAGES=core,cli` name two packages, as in the action.
+- **All packages are checked before the first upload.** A dry run packages every selected package and
+  builds it against the others, also packages with local dependencies, which it skipped before. A real
+  run makes the same check first, so an error in a dependant is found while nothing is published. A
+  missing description or license, which crates.io requires, is an error too. All packages of one run
+  have to go to the same registry. Dry runs and releases take longer, because the check builds
+  everything from scratch, and they need Cargo 1.93 or newer.
+- **`resolve-versions` refuses uncommitted changes.** A run stops at the start when a package has
+  uncommitted changes, unless `--allow-dirty` is forwarded. The versions that the run writes itself
+  are put back when it ends.
+- **Development dependencies without a version no longer block publishing.** They stay as they are,
+  also with `resolve-versions`, and do not order the packages. A crate can use itself or one of its
+  dependants in its tests. Packages that still depend on each other are named before the first upload.

@@ -2,7 +2,9 @@
 
 use crate::Options;
 use crate::graph::build_dag;
-use crate::package::{Package, find_packages};
+use crate::manifest::ManifestEdits;
+use crate::package::{Package, find_packages, package_list};
+use crate::preflight::{check_committed, check_publishable};
 use crate::workspace::update_workspace_dependencies;
 use action_core as action;
 use color_eyre::eyre;
@@ -18,8 +20,11 @@ use tokio::sync::watch;
 /// [`Options::concurrency_limit`], while each dependant waits for its dependencies to appear in the
 /// index of the registry they are published to.
 ///
-/// Versionless development dependencies on private packages are excluded because Cargo omits them
-/// from the published manifest.
+/// Development dependencies without a version are no part of the graph, because Cargo omits them from
+/// the published manifest.
+///
+/// Before the first upload, Cargo packages and builds all selected packages against each other, so
+/// that an error in one of them is found while none is published.
 ///
 /// When the registry's `min-publish-age` rejects the release of a local dependency as too new, the
 /// package is published again with `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`.
@@ -31,7 +36,7 @@ use tokio::sync::watch;
 ///
 /// Returns an error when the options or Cargo metadata are invalid, an included or excluded name
 /// matches no package, dependency versions cannot be resolved, a selected package depends on a
-/// private one, or a package cannot be published.
+/// private one, selected packages depend on each other, or a package cannot be published.
 ///
 /// A failed `cargo publish` is repeated only when the failure passes by itself: the registry is
 /// unavailable or limits the rate, or its index does not list a local dependency yet.
@@ -40,8 +45,16 @@ use tokio::sync::watch;
 /// those that were not.
 ///
 /// A dependency that `min-publish-age` rejects fails at once, unless the exemption above applies.
-pub async fn publish(mut options: Options) -> eyre::Result<()> {
+pub async fn publish(options: Options) -> eyre::Result<()> {
     options.validate()?;
+    let edits = ManifestEdits::default();
+    let result = publish_with_edits(options, &edits).await;
+    edits.restore();
+    result
+}
+
+/// Publishes the selected packages, leaving the manifests it changes in `edits`.
+async fn publish_with_edits(mut options: Options, edits: &ManifestEdits) -> eyre::Result<()> {
     action::info!("searching cargo packages at {}", options.path.display());
 
     let manifest_path = if options.path.is_file() {
@@ -54,33 +67,39 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
         .exec()?;
 
     let mut packages = find_packages(&metadata, &options)?;
+    let selected: Vec<_> = packages
+        .values()
+        .filter(|package| package.should_publish)
+        .cloned()
+        .collect();
+    action::info!("selected packages: {}", package_list(selected.iter()));
+    // Without a package to name, Cargo would choose the packages itself.
+    if selected.is_empty() {
+        return Ok(());
+    }
+
+    if options.resolve_versions && !options.allows_dirty() {
+        check_committed(&selected, &metadata).await?;
+    }
     // For workspaces using `[workspace.dependencies]`, ensure local path
     // dependencies have explicit versions before we start publishing.
-    let workspace_changed = update_workspace_dependencies(&metadata, &packages, &options).await?;
-    if workspace_changed && !options.dry_run {
+    if update_workspace_dependencies(&metadata, &packages, &options, edits).await? {
         // Cargo metadata retains the old requirements, so reload it after manifest mutation.
         metadata = cargo_metadata::MetadataCommand::new()
             .manifest_path(&manifest_path)
             .exec()?;
         packages = find_packages(&metadata, &options)?;
     }
-    build_dag(&metadata, &packages, &options).await?;
+    build_dag(&metadata, &packages, &options, edits).await?;
 
-    action::info!(
-        "found packages: {:?}",
-        packages
-            .values()
-            .map(|p| p.inner.name.clone())
-            .collect::<Vec<_>>()
-    );
+    action::info!("checking that the packages can be published");
+    check_publishable(&selected, &metadata, &options).await?;
+    if options.dry_run {
+        return Ok(());
+    }
 
     options.max_retries = Some(options.max_retries.unwrap_or(2 * packages.len()));
     let options = Arc::new(options);
-
-    if packages.is_empty() {
-        // Fast path: nothing to publish.
-        return Ok(());
-    }
     let ready = packages.values().filter(|p| p.ready()).cloned().collect();
     let limit = options.concurrency_limit.unwrap_or(4);
     let failures = publish_in_dependency_order(ready, limit, |p, run_failed| {
@@ -89,7 +108,7 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
     .await;
 
     let (published, unpublished): (Vec<_>, Vec<_>) = packages
-        .values()
+        .into_values()
         .filter(|package| package.should_publish)
         .partition(|package| package.published());
     if unpublished.is_empty() {
@@ -98,23 +117,10 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
     let mut report: Vec<_> = failures.iter().map(ToString::to_string).collect();
     report.push(format!(
         "published: {}; not published: {}",
-        package_list(&published),
-        package_list(&unpublished),
+        package_list(published.iter()),
+        package_list(unpublished.iter()),
     ));
     eyre::bail!("{}", report.join("\n"));
-}
-
-/// Lists packages alphabetically by name and version.
-fn package_list(packages: &[&Arc<Package>]) -> String {
-    let mut names: Vec<_> = packages
-        .iter()
-        .map(|package| format!("{}@{}", package.inner.name, package.inner.version))
-        .collect();
-    if names.is_empty() {
-        return "none".to_string();
-    }
-    names.sort();
-    names.join(", ")
 }
 
 /// Publishes `ready` packages and the dependants they unblock, at most `limit` at a time.

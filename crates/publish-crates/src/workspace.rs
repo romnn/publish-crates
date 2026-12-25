@@ -1,27 +1,31 @@
 //! Version resolution for local packages in `[workspace.dependencies]`.
 
 use crate::Options;
+use crate::manifest::ManifestEdits;
 use crate::package::Package;
-use action_core as action;
 use cargo_metadata::DependencyKind;
 use color_eyre::eyre;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Updates local path dependency versions in `[workspace.dependencies]`.
+/// Writes the versions of local packages into `[workspace.dependencies]`.
 ///
-/// This is required for newer Cargo versions which enforce that any
-/// published dependency that has a `path` also specifies an explicit
-/// version requirement. For workspaces that rely on `[workspace.dependencies]`
-/// plus `foo.workspace = true` in member manifests, the version must be set
-/// on the workspace-level dependency.
+/// Cargo publishes a dependency that has a `path` only with a version requirement.
+/// Members that inherit the dependency with `foo.workspace = true` cannot declare one, so the
+/// workspace's entry has to.
+///
+/// An entry without a version that only development dependencies inherit stays as it is, because
+/// Cargo omits those from the published manifest.
+///
+/// Returns whether the workspace's manifest changed.
 pub(crate) async fn update_workspace_dependencies(
     metadata: &cargo_metadata::Metadata,
     packages: &HashMap<PathBuf, Arc<Package>>,
     options: &Options,
+    edits: &ManifestEdits,
 ) -> eyre::Result<bool> {
-    use toml_edit::{DocumentMut, Item, Value, value};
+    use toml_edit::{DocumentMut, Item, value};
 
     // Fast path: nothing to do when resolve_versions is disabled.
     if !options.resolve_versions {
@@ -29,111 +33,60 @@ pub(crate) async fn update_workspace_dependencies(
     }
 
     let workspace_manifest_path = metadata.workspace_root.join("Cargo.toml");
-    let manifest = tokio::fs::read_to_string(&workspace_manifest_path).await?;
-    let mut manifest = manifest.parse::<DocumentMut>()?;
+    let original = tokio::fs::read_to_string(&workspace_manifest_path).await?;
+    let mut manifest = original.parse::<DocumentMut>()?;
     let mut need_update = false;
 
-    // Index package names once because every workspace dependency may need a lookup.
-    let mut name_to_pkg: HashMap<String, &Arc<Package>> = HashMap::new();
-    for pkg in packages.values() {
-        name_to_pkg.insert(pkg.inner.name.to_string(), pkg);
-    }
-
-    let required_versions = packages
+    let versions: HashMap<&str, &semver::Version> = packages
+        .values()
+        .map(|package| (package.inner.name.as_str(), &package.inner.version))
+        .collect();
+    let needs_version: HashSet<&str> = packages
         .values()
         .filter(|package| package.should_publish)
         .flat_map(|package| &package.inner.dependencies)
-        .filter(|dependency| {
-            let Some(path) = dependency.path.as_ref().map(PathBuf::from) else {
-                return false;
-            };
-            let Some(target) = packages.get(&path) else {
-                return false;
-            };
-
-            dependency.kind != DependencyKind::Development
-                || dependency.req != semver::VersionReq::STAR
-                || target.publishable
-        })
+        .filter(|dependency| dependency.kind != DependencyKind::Development)
         .map(|dependency| dependency.name.as_str())
-        .collect::<HashSet<_>>();
+        .collect();
 
-    if let Some(workspace) = manifest.get_mut("workspace")
-        && let Some(deps_item) = workspace.get_mut("dependencies")
-        && let Some(table) = deps_item.as_table_mut()
+    if let Some(dependencies) = manifest
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(Item::as_table_like_mut)
     {
-        for (name, item) in table.iter_mut() {
-            // Only consider workspace dependencies that correspond
-            // to local workspace members.
-            let dep_name = name.get().to_string();
-            let package_name = item
-                .as_inline_table()
-                .and_then(|dependency| dependency.get("package"))
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    item.as_table()
-                        .and_then(|dependency| dependency.get("package"))
-                        .and_then(Item::as_str)
-                })
-                .unwrap_or(&dep_name)
-                .to_string();
-            let Some(pkg) = name_to_pkg.get(&package_name) else {
+        for (key, item) in dependencies.iter_mut() {
+            // Registry dependencies have no path, and simple ones such as `foo = "1"` are no table.
+            let Some(dependency) = item
+                .as_table_like_mut()
+                .filter(|dependency| dependency.contains_key("path"))
+            else {
                 continue;
             };
-            if !required_versions.contains(package_name.as_str()) {
+            let name = dependency
+                .get("package")
+                .and_then(Item::as_str)
+                .unwrap_or(key.get());
+            let Some(version) = versions.get(name) else {
+                continue;
+            };
+            let current = dependency.get("version").and_then(Item::as_str);
+            let resolved = format!("={version}");
+            if current == Some(resolved.as_str())
+                || (current.is_none() && !needs_version.contains(name))
+            {
                 continue;
             }
 
-            // Skip simple string dependencies like `foo = "1"`.
-            if item.is_str() {
-                continue;
+            dependency.insert("version", value(resolved));
+            if let Some(inline_table) = item.as_inline_table_mut() {
+                inline_table.fmt();
             }
-
-            // Handle both inline tables and normal tables.
-            if let Some(inline) = item.as_inline_table_mut() {
-                let has_path = inline.get("path").is_some();
-                let ver_req = format!("={}", pkg.inner.version);
-                let has_resolved_version =
-                    inline.get("version").and_then(Value::as_str) == Some(ver_req.as_str());
-
-                if !has_path || has_resolved_version {
-                    continue;
-                }
-
-                inline.insert("version", Value::from(ver_req));
-                inline.fmt();
-                need_update = true;
-            } else if let Some(table_item) = item.as_table_mut() {
-                let has_path = table_item.get("path").is_some();
-                let ver_req = format!("={}", pkg.inner.version);
-                let has_resolved_version =
-                    table_item.get("version").and_then(Item::as_str) == Some(ver_req.as_str());
-
-                if !has_path || has_resolved_version {
-                    continue;
-                }
-
-                table_item["version"] = value(ver_req);
-                need_update = true;
-            }
+            need_update = true;
         }
     }
 
-    // Persist changes to the workspace manifest.
-    if !options.dry_run && need_update {
-        use tokio::io::AsyncWriteExt;
-        action::debug!("{}", &manifest.to_string());
-        action::info!(
-            "updating workspace manifest {}",
-            workspace_manifest_path.as_str()
-        );
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&workspace_manifest_path)
-            .await?;
-        f.write_all(manifest.to_string().as_bytes()).await?;
-        f.flush().await?;
+    if need_update {
+        edits.write(workspace_manifest_path, original, &manifest)?;
     }
 
     Ok(need_update)
@@ -144,6 +97,7 @@ mod tests {
     use indoc::indoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
+    use crate::manifest::ManifestEdits;
     use crate::test_support::{options, package_map, write_member};
 
     /// Verifies workspace-level path dependencies are resolved without changing unrelated entries.
@@ -198,20 +152,9 @@ mod tests {
         let mut options = options(workspace_manifest_path.clone());
         options.resolve_versions = true;
 
-        // Exercise the helper in dry-run mode before allowing it to persist changes.
         let original_manifest = std::fs::read_to_string(&workspace_manifest_path).unwrap();
-        options.dry_run = true;
-        let changed = super::update_workspace_dependencies(&metadata, &packages, &options)
-            .await
-            .unwrap();
-        sim_assert_eq!(changed, true);
-        sim_assert_eq!(
-            std::fs::read_to_string(&workspace_manifest_path).unwrap(),
-            original_manifest
-        );
-
-        options.dry_run = false;
-        let changed = super::update_workspace_dependencies(&metadata, &packages, &options)
+        let edits = ManifestEdits::default();
+        let changed = super::update_workspace_dependencies(&metadata, &packages, &options, &edits)
             .await
             .unwrap();
         sim_assert_eq!(changed, true);
@@ -247,23 +190,27 @@ mod tests {
             Some("1")
         );
 
-        let changed = super::update_workspace_dependencies(&metadata, &packages, &options)
-            .await
-            .unwrap();
-        sim_assert_eq!(changed, false);
+        // Resolved versions are not written again, and nothing is resolved without the option.
+        for resolve_versions in [true, false] {
+            options.resolve_versions = resolve_versions;
+            let changed =
+                super::update_workspace_dependencies(&metadata, &packages, &options, &edits)
+                    .await
+                    .unwrap();
+            sim_assert_eq!(changed, false);
+        }
 
-        // Exercise the helper again with resolve_versions disabled; this should
-        // also be a no-op without errors.
-        options.resolve_versions = false;
-        let changed = super::update_workspace_dependencies(&metadata, &packages, &options)
-            .await
-            .unwrap();
-        sim_assert_eq!(changed, false);
+        // The manifest ends as it was.
+        edits.restore();
+        sim_assert_eq!(
+            std::fs::read_to_string(&workspace_manifest_path).unwrap(),
+            original_manifest
+        );
     }
 
-    /// Versions workspace-inherited development dependencies on publishable packages.
+    /// Keeps an entry without a version that only development dependencies inherit.
     #[tokio::test]
-    async fn workspace_publishable_dev_dependency_receives_version() {
+    async fn workspace_dev_dependency_without_a_version_stays_path_only() {
         let temp = tempfile::tempdir().expect("temporary workspace must be created");
         let workspace_manifest_path = temp.path().join("Cargo.toml");
         std::fs::write(
@@ -296,25 +243,15 @@ mod tests {
         options.resolve_versions = true;
         let packages = package_map(&metadata, &options);
 
-        let changed = super::update_workspace_dependencies(&metadata, &packages, &options)
-            .await
-            .expect("publishable development dependency must resolve");
+        let changed = super::update_workspace_dependencies(
+            &metadata,
+            &packages,
+            &options,
+            &ManifestEdits::default(),
+        )
+        .await
+        .expect("versionless development dependency must be accepted");
 
-        sim_assert_eq!(changed, true);
-        let manifest = std::fs::read_to_string(workspace_manifest_path)
-            .expect("workspace manifest must be readable")
-            .parse::<toml_edit::DocumentMut>()
-            .expect("workspace manifest must remain valid TOML");
-        let test_support = manifest
-            .get("workspace")
-            .and_then(|workspace| workspace.get("dependencies"))
-            .and_then(|dependencies| dependencies.get("test-support"))
-            .expect("development dependency must remain present");
-        sim_assert_eq!(
-            test_support
-                .get("version")
-                .and_then(toml_edit::Item::as_str),
-            Some("=1.2.3")
-        );
+        sim_assert_eq!(changed, false);
     }
 }
