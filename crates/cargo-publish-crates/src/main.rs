@@ -3,6 +3,7 @@
 use clap::Parser;
 use color_eyre::eyre::{self, eyre};
 use publish_crates as publish;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,11 +100,21 @@ impl TryFrom<Options> for publish::Options {
     }
 }
 
+/// Returns the command line without the subcommand name that Cargo adds as the first argument.
+///
+/// Cargo starts `cargo publish-crates --dry-run` as `cargo-publish-crates publish-crates --dry-run`.
+fn command_line() -> impl Iterator<Item = OsString> {
+    std::env::args_os()
+        .enumerate()
+        .filter(|(index, argument)| *index != 1 || argument != "publish-crates")
+        .map(|(_, argument)| argument)
+}
+
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     color_eyre::install()?;
 
-    let options: publish::Options = Options::parse().try_into()?;
+    let options: publish::Options = Options::parse_from(command_line()).try_into()?;
     publish::publish(options).await?;
     Ok(())
 }
