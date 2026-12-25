@@ -10,6 +10,9 @@
   value of `PUBLISH_CRATES_REGISTRY_TOKEN`. In earlier versions, these errors and the help contain a
   registry token that was passed to the tool. GitHub Actions masks it when it comes from a secret;
   replace a token that is readable in any other log.
+- **A pinned action runs the tool of the same release.** An action that is pinned to a tag or commit
+  no longer runs whatever release is newest. `@main` still runs the latest release, and the `version`
+  input still chooses another one.
 - **Publishing to a private registry works.** The tool relies on Cargo, which waits until the registry
   it published to lists the new version, instead of asking crates.io. A version that the registry
   already has counts as published on every registry.
