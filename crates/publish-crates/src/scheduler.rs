@@ -11,6 +11,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// Publishes selected workspace packages in dependency order.
 ///
@@ -34,9 +35,9 @@ use std::sync::Arc;
 ///
 /// A failed `cargo publish` is repeated only when the failure passes by itself: the registry is
 /// unavailable or limits the rate, or its index does not list a local dependency yet.
-/// After any other failure no further package is started.
-/// Those already running finish, and the error names the packages that were published and those that
-/// were not.
+/// After any other failure nothing new starts.
+/// Calls that are already running finish, and the error names the packages that were published and
+/// those that were not.
 ///
 /// A dependency that `min-publish-age` rejects fails at once, unless the exemption above applies.
 pub async fn publish(mut options: Options) -> eyre::Result<()> {
@@ -82,8 +83,10 @@ pub async fn publish(mut options: Options) -> eyre::Result<()> {
     }
     let ready = packages.values().filter(|p| p.ready()).cloned().collect();
     let limit = options.concurrency_limit.unwrap_or(4);
-    let failures =
-        publish_in_dependency_order(ready, limit, |p| p.publish(Arc::clone(&options))).await;
+    let failures = publish_in_dependency_order(ready, limit, |p, run_failed| {
+        p.publish(Arc::clone(&options), run_failed)
+    })
+    .await;
 
     let (published, unpublished): (Vec<_>, Vec<_>) = packages
         .values()
@@ -120,6 +123,7 @@ fn package_list(packages: &[&Arc<Package>]) -> String {
 ///
 /// After a failure no further package is started, but the running ones finish: an upload that is cut
 /// off may still reach the registry.
+/// The receiver that `publish_package` gets turns true then, so that a package does not start again.
 /// Returns every failure.
 async fn publish_in_dependency_order<F, Fut>(
     mut ready: VecDeque<Arc<Package>>,
@@ -127,11 +131,12 @@ async fn publish_in_dependency_order<F, Fut>(
     mut publish_package: F,
 ) -> Vec<eyre::Report>
 where
-    F: FnMut(Arc<Package>) -> Fut,
+    F: FnMut(Arc<Package>, watch::Receiver<bool>) -> Fut,
     Fut: Future<Output = eyre::Result<Arc<Package>>>,
 {
     let mut tasks = FuturesUnordered::new();
     let mut failures = Vec::new();
+    let run_failed = watch::Sender::new(false);
     loop {
         while failures.is_empty() && tasks.len() < limit {
             match ready.pop_front() {
@@ -142,13 +147,16 @@ where
                         p.inner.version
                     );
                 }
-                Some(p) => tasks.push(publish_package(p)),
+                Some(p) => tasks.push(publish_package(p, run_failed.subscribe())),
                 None => break,
             }
         }
 
         match tasks.next().await {
-            Some(Err(err)) => failures.push(err),
+            Some(Err(err)) => {
+                failures.push(err);
+                run_failed.send_replace(true);
+            }
             Some(Ok(completed)) => {
                 // Newly unblocked dependants
                 ready.extend(
@@ -221,7 +229,7 @@ mod tests {
         let running = AtomicUsize::new(0);
         let most = AtomicUsize::new(0);
         let published = AtomicUsize::new(0);
-        let failures = super::publish_in_dependency_order(packages, limit, async |package| {
+        let failures = super::publish_in_dependency_order(packages, limit, async |package, _| {
             let now = running.fetch_add(1, Ordering::SeqCst) + 1;
             most.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -246,22 +254,23 @@ mod tests {
         sim_assert_eq!(most_concurrent_publishes(usize::MAX).await, 5);
     }
 
-    /// Lets the running package finish after another one failed, and starts no third one.
+    /// Lets the running package finish after another one failed, tells it so, and starts no third one.
     #[tokio::test]
     async fn a_failure_stops_only_what_has_not_started() {
         let temp = tempfile::tempdir().expect("temporary workspace must be created");
         let packages = independent_packages(temp.path(), &["rejected", "running", "waiting"]);
 
         let finished = Mutex::new(Vec::new());
-        let failures = super::publish_in_dependency_order(packages, 2, async |package| {
-            if package.inner.name == "rejected" {
-                return Err(eyre::eyre!("rejected"));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            finished.lock().push(package.inner.name.to_string());
-            Ok(package)
-        })
-        .await;
+        let failures =
+            super::publish_in_dependency_order(packages, 2, async |package, mut failed| {
+                if package.inner.name == "rejected" {
+                    return Err(eyre::eyre!("rejected"));
+                }
+                failed.wait_for(|failed| *failed).await?;
+                finished.lock().push(package.inner.name.to_string());
+                Ok(package)
+            })
+            .await;
 
         sim_assert_eq!(finished.into_inner(), ["running"]);
         sim_assert_eq!(

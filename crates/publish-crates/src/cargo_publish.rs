@@ -9,6 +9,7 @@ use crate::package::Package;
 use action_core as action;
 use color_eyre::eyre;
 use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
 
 const DATETIME_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] =
@@ -72,11 +73,14 @@ impl Package {
     ///
     /// Unless `caller_chose_publish_age` is set, a local dependency that the registry's
     /// `min-publish-age` rejects is allowed for one more attempt that does not count as a retry.
+    ///
+    /// Once `run_failed` turns true, no further attempt starts.
     pub async fn attempt_publish(
         &self,
         mut cmd: async_process::Command,
         max_retries: usize,
         caller_chose_publish_age: bool,
+        mut run_failed: watch::Receiver<bool>,
     ) -> eyre::Result<()> {
         let mut attempt = 0;
         let mut allows_too_new_dependencies = false;
@@ -145,12 +149,21 @@ impl Package {
                     .format(DATETIME_FORMAT)
                     .unwrap_or_else(|_| humantime::format_rfc3339(next_attempt).to_string())
             );
-            sleep(wait_duration).await;
+            tokio::select! {
+                () = sleep(wait_duration) => {}
+                Ok(_) = run_failed.wait_for(|failed| *failed) => {
+                    return Err(self.failure(&stderr));
+                }
+            }
         }
     }
 
     /// Publishes this package after all local dependencies are available.
-    pub async fn publish(self: Arc<Self>, options: Arc<Options>) -> eyre::Result<Arc<Self>> {
+    pub async fn publish(
+        self: Arc<Self>,
+        options: Arc<Options>,
+        run_failed: watch::Receiver<bool>,
+    ) -> eyre::Result<Arc<Self>> {
         use async_process::Command;
 
         action::info!("[{}@{}] publishing", self.inner.name, self.inner.version);
@@ -187,7 +200,7 @@ impl Package {
 
         let max_retries = options.max_retries.unwrap_or(10);
         let caller_chose_publish_age = std::env::var_os(INCOMPATIBLE_PUBLISH_AGE_ENV).is_some();
-        self.attempt_publish(cmd, max_retries, caller_chose_publish_age)
+        self.attempt_publish(cmd, max_retries, caller_chose_publish_age, run_failed)
             .await?;
 
         if options.dry_run {
@@ -226,6 +239,7 @@ mod tests {
 
     use indoc::formatdoc;
     use similar_asserts::assert_eq as sim_assert_eq;
+    use tokio::sync::watch;
 
     use crate::test_support::consumer_of_local_foo;
 
@@ -274,9 +288,15 @@ mod tests {
         max_retries: usize,
         caller_chose_publish_age: bool,
     ) -> color_eyre::eyre::Result<()> {
+        let run_failed = watch::Sender::new(false);
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            package.attempt_publish(cmd, max_retries, caller_chose_publish_age),
+            package.attempt_publish(
+                cmd,
+                max_retries,
+                caller_chose_publish_age,
+                run_failed.subscribe(),
+            ),
         )
         .await
         .expect("a permanent failure must not wait for a retry")
@@ -347,6 +367,28 @@ mod tests {
         let result = attempt_bounded(&consumer, stub, 1, false).await;
 
         assert!(result.is_err(), "a compile error must fail publishing");
+        sim_assert_eq!(recorded(&log), ["strict"]);
+    }
+
+    /// Gives up a retry when another package has failed, instead of waiting for it.
+    #[tokio::test]
+    async fn a_failed_run_ends_the_wait_for_a_retry() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let consumer = consumer_of_local_foo(temp.path()).await;
+        let log = temp.path().join("runs.log");
+        let rate_limit = "error: the remote server responded with an error \
+                          (status 429 Too Many Requests): try again later";
+
+        let stub = publish_stub(&log, rate_limit, None);
+        let run_failed = watch::Sender::new(true);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            consumer.attempt_publish(stub, 1, false, run_failed.subscribe()),
+        )
+        .await
+        .expect("a failed run must not wait for a retry");
+
+        assert!(result.is_err(), "the rate limit must fail publishing");
         sim_assert_eq!(recorded(&log), ["strict"]);
     }
 

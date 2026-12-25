@@ -65,8 +65,8 @@ pub(crate) fn unresolved_dependency(stderr: &str) -> Option<&str> {
 
 /// Returns how long to wait for a registry failure to pass, or `None` when it is no such failure.
 ///
-/// These are the failures that Cargo itself treats as temporary when it downloads: a rate limit, a
-/// server error, and a broken connection.
+/// These are a rate limit, a server error, and a connection that broke or timed out.
+/// Cargo itself repeats only downloads after them, never an upload.
 pub(crate) fn registry_backoff(stderr: &str) -> Option<Duration> {
     // Cargo's warnings also name failures that a later try of its own got past.
     let (_, error) = stderr.split_once("error: ")?;
@@ -85,8 +85,10 @@ pub(crate) fn registry_backoff(stderr: &str) -> Option<Duration> {
 
     // curl numbers a failed lookup, connection or transfer, as in `[7] Could not connect to server`.
     let is_broken_connection = error.lines().map(str::trim_start).any(|line| {
-        line.starts_with("transfer too slow: ")
-            || [5, 6, 7, 16, 18, 28, 35, 55, 56, 92]
+        // Cargo words a `503` that crates.io sends after 30 seconds as a timeout.
+        line.starts_with("Request timed out after 30 seconds")
+            || line.starts_with("transfer too slow: ")
+            || [5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92]
                 .iter()
                 .any(|code| line.starts_with(&format!("[{code}] ")))
     });
@@ -127,6 +129,12 @@ mod tests {
             Caused by:
               [7] Could not connect to server (Failed to connect to 127.0.0.1:1)
         "};
+        let timeout = indoc! {"
+            error: failed to publish micromux v0.4.6 to registry at https://crates.io
+
+            Caused by:
+              Request timed out after 30 seconds. If you're trying to upload a crate it may be too large.
+        "};
         let forbidden = indoc! {"
             error: failed to publish micromux v0.4.6 to registry at https://crates.io
 
@@ -147,6 +155,7 @@ mod tests {
             (upload_without_message, Some(5)),
             (index, Some(5)),
             (connection, Some(5)),
+            (timeout, Some(5)),
             (forbidden, None),
             (compile_error, None),
             (no_token, None),

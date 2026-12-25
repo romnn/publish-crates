@@ -17,5 +17,5 @@
   network failures and a local dependency that the index does not list yet are retried. A compile
   error, an uncommitted change or a missing token no longer waits five minutes per attempt. The
   library no longer exports `PublishError`, which no function returned.
-- **After a failure, uploads that are already running finish.** No further package is started, and the
-  error lists the packages that were published and those that were not.
+- **After a failure, uploads that are already running finish.** Nothing new starts, also no retry, and
+  the error lists the packages that were published and those that were not.
