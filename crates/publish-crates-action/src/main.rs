@@ -157,8 +157,6 @@ mod tests {
         use input::SetInput;
         use std::collections::HashMap;
 
-        color_eyre::install()?;
-
         let config = indoc! {"
             registry-token: test-token
             resolve-versions: true
@@ -181,10 +179,7 @@ mod tests {
                 PublishCratesActionInput::Token,
                 Some("${{ github.token }}".to_string()),
             ),
-            (
-                PublishCratesActionInput::Version,
-                Some("latest".to_string()),
-            ),
+            (PublishCratesActionInput::Version, None),
             (PublishCratesActionInput::DryRun, Some("false".to_string())),
             (PublishCratesActionInput::Path, Some(".".to_string())),
             (
@@ -222,20 +217,62 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn action_forwards_every_publishing_input() -> eyre::Result<()> {
+    /// Returns the step of the composite action that is called `name`.
+    fn action_step(name: &str) -> eyre::Result<serde_yaml::Value> {
         let action =
             serde_yaml::from_str::<serde_yaml::Value>(include_str!("../../../action.yml"))?;
-        let publish_step = action
+        action
             .get("runs")
             .and_then(|runs| runs.get("steps"))
             .and_then(serde_yaml::Value::as_sequence)
             .and_then(|steps| {
-                steps.iter().find(|step| {
-                    step.get("name").and_then(serde_yaml::Value::as_str) == Some("Publish crates")
-                })
+                steps
+                    .iter()
+                    .find(|step| step.get("name").and_then(serde_yaml::Value::as_str) == Some(name))
             })
-            .ok_or_else(|| eyre::eyre!("publish step is missing"))?;
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("step {name} is missing"))
+    }
+
+    /// Runs the release that a pinned action belongs to, unless the caller names another one.
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_action_runs_its_own_release() -> eyre::Result<()> {
+        let step = action_step("Choose the release of the tool")?;
+        let script = step
+            .get("run")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| eyre::eyre!("the step has no script"))?;
+        let own_release = concat!("v", env!("CARGO_PKG_VERSION"));
+
+        for (action_ref, version, expected) in [
+            (own_release, "", own_release),
+            ("4ae384eb34", "", own_release),
+            ("main", "", "latest"),
+            (own_release, "v0.1.0", "v0.1.0"),
+        ] {
+            let output = std::process::Command::new("bash")
+                .args(["-euo", "pipefail", "-c", script])
+                .env("ACTION_REF", action_ref)
+                .env("VERSION", version)
+                .env(
+                    "GITHUB_ACTION_PATH",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
+                )
+                .env("GITHUB_OUTPUT", "/dev/stdout")
+                .output()?;
+            sim_assert_eq!(
+                String::from_utf8(output.stdout)?,
+                format!("version={expected}\n"),
+                "{action_ref} {version}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn action_forwards_every_publishing_input() -> eyre::Result<()> {
+        let publish_step = action_step("Publish crates")?;
         let forwarded = publish_step
             .get("env")
             .and_then(serde_yaml::Value::as_mapping)

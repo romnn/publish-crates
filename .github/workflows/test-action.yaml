@@ -23,5 +23,7 @@ jobs:
       - name: Exercise the action
         uses: ./
         with:
+          # The release that a version bump names is built only after this runs.
+          version: latest
           dry-run: true
           resolve-versions: true

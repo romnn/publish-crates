@@ -124,6 +124,9 @@ Set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=deny` to keep the policy for every 
     max-retries: 5
 ```
 
+An action that is pinned to a tag or commit after v0.1.2 runs the tool of the same release, while
+`@main` runs the latest one. Set `version` to run another release.
+
 `include` and `exclude` accept comma- or whitespace-separated package names. `extra-args` accepts a
 shell-quoted argument string and forwards each parsed argument to `cargo publish`.
 

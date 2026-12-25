@@ -6,8 +6,7 @@ branding:
   color: orange
 inputs:
   version:
-    description: Version of the tool (defaults to the version of the action)
-    default: "latest"
+    description: Release of the tool to run, such as v0.1.2 or latest (defaults to the action's own release, and to latest for the action's main branch)
   token:
     description: Github API token
     default: ${{ github.token }}
@@ -41,10 +40,25 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Choose the release of the tool
+      id: tool
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+      # A tag or commit pins the action, and with it the tool. The main branch follows the releases,
+      # because the version it names has no release yet while that is being built.
+      run: |
+        if [ "$ACTION_REF" = main ]; then
+          default=latest
+        else
+          default="v$(sed -n 's/^version = "\(.*\)"$/\1/p' "$GITHUB_ACTION_PATH/Cargo.toml")"
+        fi
+        echo "version=${VERSION:-$default}" >> "$GITHUB_OUTPUT"
     - name: Install publish-crates-action
       uses: romnn/action-release-download@main
       with:
-        version: ${{ inputs.version }}
+        version: ${{ steps.tool.outputs.version }}
         repo: romnn/publish-crates
         # prettier-ignore
         assets: |
