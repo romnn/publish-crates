@@ -52,17 +52,21 @@ Run against the current workspace:
 cargo publish-crates --dry-run
 ```
 
-Select packages by Cargo package name. Exclusions take precedence over inclusions:
+Select packages by Cargo package name. Exclusions take precedence over inclusions, and a name that
+matches no package is an error:
 
 ```bash
 cargo publish-crates \
   --path ./my-workspace \
-  --include core \
-  --include cli \
+  --include core,cli \
   --exclude internal-tools
 ```
 
-Arguments after `--` are forwarded to every `cargo publish` invocation:
+The path of a workspace member selects that package alone. The registry must already have the
+packages that a selected one depends on, unless they are selected too.
+
+Arguments after `--` are forwarded to every `cargo publish` invocation, except those that select
+packages, such as `--package` or `--workspace`:
 
 ```bash
 cargo publish-crates -- --registry private

@@ -43,7 +43,7 @@ pub(crate) fn package_map(
     metadata: &cargo_metadata::Metadata,
     options: &crate::Options,
 ) -> std::collections::HashMap<PathBuf, std::sync::Arc<crate::package::Package>> {
-    crate::package::find_packages(metadata, options).collect()
+    crate::package::find_packages(metadata, options).expect("selected packages must exist")
 }
 
 /// Builds a workspace where `consumer` depends on its sibling `foo` and returns `consumer`.

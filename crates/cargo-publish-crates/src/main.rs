@@ -51,9 +51,17 @@ struct Options {
     no_verify: bool,
     #[clap(long = "resolve-versions", env = format!("{ENV_PREFIX}_RESOLVE_VERSIONS"))]
     resolve_versions: bool,
-    #[clap(long = "include", env = format!("{ENV_PREFIX}_INCLUDE_PACKAGES"))]
+    #[clap(
+        long = "include",
+        env = format!("{ENV_PREFIX}_INCLUDE_PACKAGES"),
+        value_delimiter = ',',
+    )]
     include: Option<Vec<String>>,
-    #[clap(long = "exclude", env = format!("{ENV_PREFIX}_EXCLUDE_PACKAGES"))]
+    #[clap(
+        long = "exclude",
+        env = format!("{ENV_PREFIX}_EXCLUDE_PACKAGES"),
+        value_delimiter = ',',
+    )]
     exclude: Option<Vec<String>>,
     #[clap(last = true, value_name = "CARGO_PUBLISH_ARGS")]
     extra_args: Vec<String>,
@@ -128,6 +136,17 @@ mod tests {
             vec!["--registry".to_string(), "private".to_string()]
         );
         assert!(options.dry_run);
+    }
+
+    /// Keeps a blank name, which matches no package, because an empty list would select them all.
+    #[test]
+    fn splits_package_names_at_commas() {
+        for (value, expected) in [("core,cli", ["core", "cli"].as_slice()), ("", &[""])] {
+            let options = Options::try_parse_from(["cargo-publish-crates", "--include", value])
+                .expect("arguments must parse");
+            let expected = expected.iter().map(ToString::to_string).collect();
+            sim_assert_eq!(options.include, Some(expected));
+        }
     }
 
     #[test]
