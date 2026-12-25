@@ -5,6 +5,8 @@
 - **The Linux release binaries use mimalloc as Rust's global allocator.** In the musl builds of
   `cargo-publish-crates` and `publish-crates-action`, Rust allocations no longer go through musl's
   own allocator, which serializes every allocation.
+- **`cargo publish-crates` works.** The installed subcommand rejected its own name as an unexpected
+  argument, and only the direct call `cargo-publish-crates` worked.
 - **Publish errors name the package instead of the command.** A failed `cargo publish` is reported
   with the package, its version and Cargo's own message, and `--help` no longer shows the current
   value of `PUBLISH_CRATES_REGISTRY_TOKEN`. In earlier versions, these errors and the help contain a
