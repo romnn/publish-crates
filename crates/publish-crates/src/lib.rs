@@ -35,12 +35,10 @@ mod graph;
 mod manifest;
 mod options;
 mod package;
-mod registry;
 mod scheduler;
 #[cfg(test)]
 mod test_support;
 mod workspace;
 
-pub use diagnostics::PublishError;
 pub use options::Options;
 pub use scheduler::publish;

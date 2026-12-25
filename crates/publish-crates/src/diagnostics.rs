@@ -1,5 +1,7 @@
 //! Classification of `cargo publish` failures from Cargo's diagnostics.
 
+use tokio::time::Duration;
+
 /// Environment variable that overrides Cargo's `resolver.incompatible-publish-age` setting.
 pub(crate) const INCOMPATIBLE_PUBLISH_AGE_ENV: &str = "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE";
 
@@ -13,9 +15,7 @@ pub(crate) struct TooNewDependency<'a> {
 
 /// Returns the dependency whose releases Cargo rejected under the registry's `min-publish-age`.
 ///
-/// Only this diagnostic marks the rejection as permanent.
-/// Other resolution failures, such as a version or feature the registry index does not list yet,
-/// stay retryable.
+/// Waiting does not help here, unlike for a version or feature the registry index does not list yet.
 pub(crate) fn too_new_dependency(stderr: &str) -> Option<TooNewDependency<'_>> {
     const REQUIREMENT: &str = "failed to select a version for the requirement `";
 
@@ -42,112 +42,129 @@ pub(crate) fn too_new_dependency(stderr: &str) -> Option<TooNewDependency<'_>> {
 /// same output is real.
 /// The error is not anchored to the line start, because stripped progress output can precede it.
 pub(crate) fn is_already_published(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        line.contains("error: crate ") && line.contains(" already exists on crates.io index")
+    stderr
+        .lines()
+        .any(|line| line.contains("error: crate ") && line.contains(" already exists on "))
+}
+
+/// Returns the dependency for which Cargo found no matching version in the registry's index.
+pub(crate) fn unresolved_dependency(stderr: &str) -> Option<&str> {
+    // The package is not listed at all, or no listed version matches, or one lacks a feature.
+    [
+        "no matching package named `",
+        "failed to select a version for the requirement `",
+        "failed to select a version for `",
+    ]
+    .iter()
+    .find_map(|message| {
+        let (_, dependency) = stderr.split_once(message)?;
+        // The closing quote ends a bare name, and a space ends the name in a requirement.
+        dependency.split(['`', ' ']).next()
     })
 }
 
-/// Classification of publishing errors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PublishError {
-    /// An error without a recognized HTTP status code.
-    Unknown,
-    /// A transient HTTP error that may succeed when retried.
-    Retryable(http::StatusCode),
-    /// An HTTP error that should not be retried.
-    Fatal(http::StatusCode),
-}
-
-impl PublishError {
-    /// Returns the recognized HTTP status code, if one was found.
-    #[must_use]
-    pub fn code(&self) -> Option<&http::StatusCode> {
-        match self {
-            Self::Unknown => None,
-            Self::Retryable(code) | Self::Fatal(code) => Some(code),
-        }
-    }
-}
-
-/// Classifies a `cargo publish` error from HTTP status text.
+/// Returns how long to wait for a registry failure to pass, or `None` when it is no such failure.
 ///
-/// This approach assumes that the error messages of `cargo publish` include network errors
-/// in the form `<code> <canonical_reason>`.
-///
-/// Classification:
-///
-/// - [`PublishError::Retryable`] for temporary or intermittent errors.
-/// - [`PublishError::Fatal`] for permanent errors such as missing permissions.
-/// - [`PublishError::Unknown`] when no recognized status text is present.
-pub(crate) fn classify_publish_error(text: &str) -> PublishError {
-    for code_num in 100u16..=599 {
-        let Ok(code) = http::StatusCode::from_u16(code_num) else {
-            continue;
-        };
-        let Some(reason) = code.canonical_reason() else {
-            continue;
-        };
+/// These are a rate limit, a server error, and a connection that broke or timed out.
+/// Cargo itself repeats only downloads after them, never an upload.
+pub(crate) fn registry_backoff(stderr: &str) -> Option<Duration> {
+    // Cargo's warnings also name failures that a later try of its own got past.
+    let (_, error) = stderr.split_once("error: ")?;
 
-        let needle = format!("{} {}", code.as_str(), reason);
-        if text.contains(&needle) {
-            if code.is_redirection()
-                || code.is_server_error()
-                || code == http::StatusCode::NOT_FOUND
-                || code == http::StatusCode::REQUEST_TIMEOUT
-                || code == http::StatusCode::CONFLICT
-                || code == http::StatusCode::GONE
-                || code == http::StatusCode::PRECONDITION_FAILED
-                || code == http::StatusCode::RANGE_NOT_SATISFIABLE
-                || code == http::StatusCode::EXPECTATION_FAILED
-                || code == http::StatusCode::MISDIRECTED_REQUEST
-                || code == http::StatusCode::UNPROCESSABLE_ENTITY
-                || code == http::StatusCode::LOCKED
-                || code == http::StatusCode::FAILED_DEPENDENCY
-                || code == http::StatusCode::TOO_EARLY
-                || code == http::StatusCode::UPGRADE_REQUIRED
-                || code == http::StatusCode::PRECONDITION_REQUIRED
-                || code == http::StatusCode::TOO_MANY_REQUESTS
-                || code == http::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-            {
-                return PublishError::Retryable(code);
-            }
-            return PublishError::Fatal(code);
-        }
+    // An upload's answer reads `(status 503 Service Unavailable)` or `got 503`, a download's `got 503`.
+    let status = ["(status ", ", got "].iter().find_map(|label| {
+        let (_, status) = error.split_once(label)?;
+        status.get(..3)?.parse::<u16>().ok()
+    });
+    match status {
+        // crates.io admits one new crate every ten minutes once its burst is used up.
+        Some(429) => return Some(Duration::from_mins(10)),
+        Some(500..=599) => return Some(Duration::from_mins(5)),
+        _ => {}
     }
 
-    PublishError::Unknown
+    // curl numbers a failed lookup, connection or transfer, as in `[7] Could not connect to server`.
+    let is_broken_connection = error.lines().map(str::trim_start).any(|line| {
+        // Cargo words a `503` that crates.io sends after 30 seconds as a timeout.
+        line.starts_with("Request timed out after 30 seconds")
+            || line.starts_with("transfer too slow: ")
+            || [5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92]
+                .iter()
+                .any(|code| line.starts_with(&format!("[{code}] ")))
+    });
+    is_broken_connection.then_some(Duration::from_mins(5))
 }
 
 #[cfg(test)]
 mod tests {
     use indoc::{formatdoc, indoc};
     use similar_asserts::assert_eq as sim_assert_eq;
+    use tokio::time::Duration;
 
+    /// Waits for a registry that is busy, down or unreachable, in the words of cargo 1.100.
     #[test]
-    fn classifies_retryable_fatal_and_unknown_publish_errors() {
-        let cases = [
-            (
-                "the remote server responded with 429 Too Many Requests",
-                super::PublishError::Retryable(http::StatusCode::TOO_MANY_REQUESTS),
-            ),
-            (
-                "the remote server responded with 500 Internal Server Error",
-                super::PublishError::Retryable(http::StatusCode::INTERNAL_SERVER_ERROR),
-            ),
-            (
-                "the remote server responded with 403 Forbidden",
-                super::PublishError::Fatal(http::StatusCode::FORBIDDEN),
-            ),
-            (
-                "the remote server responded with an unknown error",
-                super::PublishError::Unknown,
-            ),
-        ];
+    fn waits_only_for_registry_failures_that_pass() {
+        let rate_limit = indoc! {"
+            error: failed to publish micromux v0.4.6 to registry at https://crates.io
 
-        for (message, expected) in cases {
-            let error = super::classify_publish_error(message);
-            sim_assert_eq!(error, expected);
-            sim_assert_eq!(error.code(), expected.code());
+            Caused by:
+              the remote server responded with an error (status 429 Too Many Requests): try again later
+        "};
+        let upload_without_message = indoc! {"
+            error: failed to publish micromux v0.4.6 to registry at https://crates.io
+
+            Caused by:
+              failed to get a 200 OK response, got 503
+              body:
+              <html>down</html>
+        "};
+        let index = indoc! {"
+            error: failed to get successful HTTP response from `https://index.crates.io/mi/cr/micromux` (127.0.0.1), got 500
+            body:
+            <html>index trouble</html>
+        "};
+        let connection = indoc! {"
+            error: failed to update registry `private`
+
+            Caused by:
+              [7] Could not connect to server (Failed to connect to 127.0.0.1:1)
+        "};
+        let timeout = indoc! {"
+            error: failed to publish micromux v0.4.6 to registry at https://crates.io
+
+            Caused by:
+              Request timed out after 30 seconds. If you're trying to upload a crate it may be too large.
+        "};
+        let forbidden = indoc! {"
+            error: failed to publish micromux v0.4.6 to registry at https://crates.io
+
+            Caused by:
+              the remote server responded with an error (status 403 Forbidden): not an owner
+        "};
+        // Cargo got past the network error, so only the compile error counts.
+        let compile_error = indoc! {"
+            warning: spurious network error (3 tries remaining): [6] Could not resolve hostname
+            error[E0308]: mismatched types
+            error: could not compile `micromux` (lib) due to 1 previous error
+            error: failed to verify package tarball
+        "};
+        let no_token = "error: no token found, please run `cargo login`\n";
+
+        for (stderr, minutes) in [
+            (rate_limit, Some(10)),
+            (upload_without_message, Some(5)),
+            (index, Some(5)),
+            (connection, Some(5)),
+            (timeout, Some(5)),
+            (forbidden, None),
+            (compile_error, None),
+            (no_token, None),
+        ] {
+            sim_assert_eq!(
+                super::registry_backoff(stderr),
+                minutes.map(Duration::from_mins),
+                "{stderr}"
+            );
         }
     }
 
@@ -169,14 +186,14 @@ mod tests {
         let dry_run = formatdoc! {"
             warning: crate micromux-control@0.4.6 already exists on crates.io index
             {too_new}"};
-        // A version the index does not list yet is the lag that publish_delay waits out.
+        // A version the index does not list yet can appear while waiting.
         let missing_version = indoc! {r#"
             error: failed to select a version for the requirement `micromux = "=0.4.7"`
             candidate versions found which didn't match: 0.4.6, 0.4.5, 0.4.4, ...
             location searched: crates.io index
             required by package `micromux-control v0.4.7 (/repo/crates/micromux-control)`
         "#};
-        // A feature conflict can also come from index lag, so it must stay retryable.
+        // So can a feature, when the index still ends at an older version.
         let feature_conflict = indoc! {"
             error: failed to select a version for `micromux`.
                 ... required by package `micromux-control v0.4.7 (/repo/crates/micromux-control)`
@@ -208,9 +225,12 @@ mod tests {
             })
         );
 
-        // Index lag stays retryable
-        sim_assert_eq!(super::too_new_dependency(missing_version), None);
-        sim_assert_eq!(super::too_new_dependency(feature_conflict), None);
+        // Index lag is no age rejection, and names the dependency to wait for
+        let missing_package = "error: no matching package named `micromux` found\n";
+        for stderr in [missing_version, feature_conflict, missing_package] {
+            sim_assert_eq!(super::too_new_dependency(stderr), None);
+            sim_assert_eq!(super::unresolved_dependency(stderr), Some("micromux"));
+        }
     }
 
     /// Treats only Cargo's duplicate error as published, not the warning a dry run prints.
@@ -225,11 +245,14 @@ mod tests {
             error: could not compile `micromux` (lib) due to 1 previous error
         "};
 
+        let private_registry = "error: crate micromux@0.4.6 already exists on `private` index\n";
+
         // Forced progress output loses its carriage return when terminal escapes are stripped.
         let after_progress = "    Updating crates.io index    error: crate micromux@0.4.6 \
                               already exists on crates.io index\n";
 
         assert!(super::is_already_published(error));
+        assert!(super::is_already_published(private_registry));
         assert!(super::is_already_published(after_progress));
         assert!(!super::is_already_published(dry_run_warning));
     }
