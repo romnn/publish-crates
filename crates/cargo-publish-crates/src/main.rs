@@ -29,7 +29,11 @@ const ENV_PREFIX: &str = "PUBLISH_CRATES";
 struct Options {
     #[clap(short = 'p', long = "path", env = format!("{ENV_PREFIX}_CRATE_PATH"))]
     path: Option<PathBuf>,
-    #[clap(long = "registry-token", env = format!("{ENV_PREFIX}_REGISTRY_TOKEN"))]
+    #[clap(
+        long = "registry-token",
+        env = format!("{ENV_PREFIX}_REGISTRY_TOKEN"),
+        hide_env_values = true,
+    )]
     registry_token: Option<String>,
     #[clap(long = "dry-run", env = format!("{ENV_PREFIX}_DRY_RUN"))]
     dry_run: bool,
@@ -99,7 +103,7 @@ async fn main() -> eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::Options;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use similar_asserts::assert_eq as sim_assert_eq;
 
     #[test]
@@ -124,6 +128,18 @@ mod tests {
             vec!["--registry".to_string(), "private".to_string()]
         );
         assert!(options.dry_run);
+    }
+
+    #[test]
+    fn help_hides_the_registry_token() {
+        let command = Options::command();
+        let registry_token = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == "registry_token")
+            .expect("the registry token must be an argument");
+
+        // Clap prints the current value of an environment variable in the help by default.
+        assert!(registry_token.is_hide_env_values_set());
     }
 
     #[test]
