@@ -41,21 +41,15 @@ pub(crate) async fn update_workspace_dependencies(
         .values()
         .map(|package| (package.inner.name.as_str(), &package.inner.version))
         .collect();
-    let mut needs_version: HashSet<String> = HashSet::new();
+    let mut needs_version = HashSet::new();
     for package in packages.values().filter(|package| package.should_publish) {
-        let has_local_non_dev = package.inner.dependencies.iter().any(|dependency| {
-            dependency.kind != DependencyKind::Development && dependency.path.is_some()
-        });
-        if !has_local_non_dev {
-            continue;
-        }
         let package_manifest = tokio::fs::read_to_string(&package.inner.manifest_path)
             .await?
             .parse::<DocumentMut>()?;
-        for dependency in &package.inner.dependencies {
-            if dependency.kind == DependencyKind::Development || dependency.path.is_none() {
-                continue;
-            }
+        let published_local_dependencies = package.inner.dependencies.iter().filter(|dependency| {
+            dependency.kind != DependencyKind::Development && dependency.path.is_some()
+        });
+        for dependency in published_local_dependencies {
             let declaration = dependency_declaration(
                 &package_manifest,
                 &manifest,
@@ -63,8 +57,8 @@ pub(crate) async fn update_workspace_dependencies(
                 dependency,
             )?;
             if declaration.inherits_workspace {
-                let dependency_key = dependency.rename.as_deref().unwrap_or(&dependency.name);
-                needs_version.insert(dependency_key.to_owned());
+                let dependency_key = dependency.rename.as_ref().unwrap_or(&dependency.name);
+                needs_version.insert(dependency_key.as_str());
             }
         }
     }
@@ -298,10 +292,10 @@ mod tests {
         write_member(
             temp.path(),
             "widget",
-            indoc! {"
+            indoc! {r#"
                 [dependencies]
-                widget-macros.workspace = true
-            "},
+                widget-macros = { path = "../widget-macros" }
+            "#},
         );
         write_member(
             temp.path(),
@@ -317,6 +311,9 @@ mod tests {
             indoc! {"
                 [dependencies]
                 widget.workspace = true
+
+                [dev-dependencies]
+                widget-macros.workspace = true
             "},
         );
 
@@ -349,13 +346,16 @@ mod tests {
                 .and_then(toml_edit::Item::as_str),
             Some("=1.2.3")
         );
-        sim_assert_eq!(
-            dependencies
-                .get("widget-dev")
-                .and_then(|dep| dep.get("version"))
-                .and_then(toml_edit::Item::as_str),
-            None
-        );
+        // `widget` is also inherited under another key, and `widget-macros` is also used by path.
+        for dev_only in ["widget-dev", "widget-macros"] {
+            sim_assert_eq!(
+                dependencies
+                    .get(dev_only)
+                    .and_then(|dep| dep.get("version"))
+                    .and_then(toml_edit::Item::as_str),
+                None
+            );
+        }
 
         // Reload metadata and verify build_dag sees no false cycle.
         let metadata = cargo_metadata::MetadataCommand::new()

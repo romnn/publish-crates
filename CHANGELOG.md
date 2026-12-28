@@ -42,4 +42,6 @@
   are put back when it ends.
 - **Development dependencies without a version no longer block publishing.** They stay as they are,
   also with `resolve-versions`, and do not order the packages. A crate can use itself or one of its
-  dependants in its tests. Packages that still depend on each other are named before the first upload.
+  dependants in its tests. An entry in `[workspace.dependencies]` that only development dependencies
+  inherit stays as it is too, even when another crate depends on the same package through a different
+  entry or a path. Packages that still depend on each other are named before the first upload.
