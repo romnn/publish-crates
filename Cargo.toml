@@ -22,7 +22,7 @@ pedantic = true
 maximal_features = true
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
