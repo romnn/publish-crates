@@ -1,7 +1,7 @@
 //! Version resolution for local packages in `[workspace.dependencies]`.
 
 use crate::Options;
-use crate::manifest::ManifestEdits;
+use crate::manifest::{ManifestEdits, dependency_declaration};
 use crate::package::Package;
 use cargo_metadata::DependencyKind;
 use color_eyre::eyre;
@@ -41,13 +41,27 @@ pub(crate) async fn update_workspace_dependencies(
         .values()
         .map(|package| (package.inner.name.as_str(), &package.inner.version))
         .collect();
-    let needs_version: HashSet<&str> = packages
-        .values()
-        .filter(|package| package.should_publish)
-        .flat_map(|package| &package.inner.dependencies)
-        .filter(|dependency| dependency.kind != DependencyKind::Development)
-        .map(|dependency| dependency.name.as_str())
-        .collect();
+    let mut needs_version = HashSet::new();
+    for package in packages.values().filter(|package| package.should_publish) {
+        let package_manifest = tokio::fs::read_to_string(&package.inner.manifest_path)
+            .await?
+            .parse::<DocumentMut>()?;
+        let published_local_dependencies = package.inner.dependencies.iter().filter(|dependency| {
+            dependency.kind != DependencyKind::Development && dependency.path.is_some()
+        });
+        for dependency in published_local_dependencies {
+            let declaration = dependency_declaration(
+                &package_manifest,
+                &manifest,
+                &package.inner.name,
+                dependency,
+            )?;
+            if declaration.inherits_workspace {
+                let dependency_key = dependency.rename.as_ref().unwrap_or(&dependency.name);
+                needs_version.insert(dependency_key.as_str());
+            }
+        }
+    }
 
     if let Some(dependencies) = manifest
         .get_mut("workspace")
@@ -72,7 +86,7 @@ pub(crate) async fn update_workspace_dependencies(
             let current = dependency.get("version").and_then(Item::as_str);
             let resolved = format!("={version}");
             if current == Some(resolved.as_str())
-                || (current.is_none() && !needs_version.contains(name))
+                || (current.is_none() && !needs_version.contains(key.get()))
             {
                 continue;
             }
@@ -253,5 +267,106 @@ mod tests {
         .expect("versionless development dependency must be accepted");
 
         sim_assert_eq!(changed, false);
+    }
+
+    /// Keeps a dev-only workspace entry versionless even when another crate has a non-dev
+    /// dependency on the same package (via a separate workspace entry or a direct path).
+    #[tokio::test]
+    async fn dev_only_workspace_entry_stays_path_only_when_package_used_elsewhere() {
+        let temp = tempfile::tempdir().expect("temporary workspace must be created");
+        let workspace_manifest_path = temp.path().join("Cargo.toml");
+        std::fs::write(
+            &workspace_manifest_path,
+            indoc! {r#"
+                [workspace]
+                members = ["crates/widget", "crates/widget-macros", "crates/consumer"]
+                resolver = "2"
+
+                [workspace.dependencies]
+                widget = { path = "crates/widget" }
+                widget-dev = { package = "widget", path = "crates/widget" }
+                widget-macros = { path = "crates/widget-macros" }
+            "#},
+        )
+        .expect("workspace manifest must be written");
+        write_member(
+            temp.path(),
+            "widget",
+            indoc! {r#"
+                [dependencies]
+                widget-macros = { path = "../widget-macros" }
+            "#},
+        );
+        write_member(
+            temp.path(),
+            "widget-macros",
+            indoc! {"
+                [dev-dependencies]
+                widget-dev.workspace = true
+            "},
+        );
+        write_member(
+            temp.path(),
+            "consumer",
+            indoc! {"
+                [dependencies]
+                widget.workspace = true
+
+                [dev-dependencies]
+                widget-macros.workspace = true
+            "},
+        );
+
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&workspace_manifest_path)
+            .exec()
+            .expect("workspace metadata must load");
+        let mut options = options(workspace_manifest_path.clone());
+        options.resolve_versions = true;
+        let packages = package_map(&metadata, &options);
+        let edits = ManifestEdits::default();
+
+        let changed = super::update_workspace_dependencies(&metadata, &packages, &options, &edits)
+            .await
+            .expect("workspace dependencies must update");
+        sim_assert_eq!(changed, true);
+
+        let updated_manifest = std::fs::read_to_string(&workspace_manifest_path)
+            .expect("workspace manifest must be readable")
+            .parse::<toml_edit::DocumentMut>()
+            .expect("workspace manifest must remain valid TOML");
+        let dependencies = updated_manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+            .expect("workspace dependencies must remain present");
+        sim_assert_eq!(
+            dependencies
+                .get("widget")
+                .and_then(|dep| dep.get("version"))
+                .and_then(toml_edit::Item::as_str),
+            Some("=1.2.3")
+        );
+        // `widget` is also inherited under another key, and `widget-macros` is also used by path.
+        for dev_only in ["widget-dev", "widget-macros"] {
+            sim_assert_eq!(
+                dependencies
+                    .get(dev_only)
+                    .and_then(|dep| dep.get("version"))
+                    .and_then(toml_edit::Item::as_str),
+                None
+            );
+        }
+
+        // Reload metadata and verify build_dag sees no false cycle.
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&workspace_manifest_path)
+            .exec()
+            .expect("updated workspace metadata must load");
+        let packages = package_map(&metadata, &options);
+        crate::graph::build_dag(&metadata, &packages, &options, &edits)
+            .await
+            .expect("dev-only workspace alias must not create a publish cycle");
+
+        edits.restore();
     }
 }
